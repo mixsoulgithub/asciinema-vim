@@ -1,4 +1,5 @@
-use crate::cast::Cast;
+use crate::cast::{Cast, Event};
+use crate::cut;
 use crate::replay::Replay;
 use std::time::Instant;
 
@@ -18,6 +19,11 @@ pub enum Action {
     Quit,
 }
 
+#[derive(Debug, Clone)]
+pub struct UndoState {
+    pub events: Vec<Event>,
+}
+
 pub struct App {
     pub mode: Mode,
     pub command: String,
@@ -32,6 +38,8 @@ pub struct App {
     pub visual_anchor_ms: i64,
     pub cursor_ms: i64,
     pub replay: Replay,
+    pub undo_stack: Vec<UndoState>,
+    pub redo_stack: Vec<UndoState>,
     pub exit: bool,
 }
 
@@ -49,6 +57,8 @@ impl App {
             visual_anchor_ms: 0,
             cursor_ms: 0,
             replay: Replay::new(cast),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             exit: false,
         }
     }
@@ -65,7 +75,91 @@ impl App {
         Ok(())
     }
 
-    fn adjust_gap(&mut self, key: char) {
+    fn cut(&mut self, cast: &mut Cast) -> Result<(), String> {
+        let s = self.visual_anchor_ms.min(self.cursor_ms);
+        let e = self.visual_anchor_ms.max(self.cursor_ms);
+        if s == e {
+            // 空选区不改变任何内容,保持 visual 模式
+            return Ok(());
+        }
+
+        // 修改事件前先独立计算剪切两端的帧状态
+        let state_s = cut::frame_state(cast, s)?;
+        let state_e = cut::frame_state(cast, e)?;
+        let new_events = cut::compute_cut_events(cast, s, e, &state_s, &state_e);
+
+        self.undo_stack.push(UndoState {
+            events: cast.events.clone(),
+        });
+        self.redo_stack.clear();
+        cast.events = new_events;
+
+        self.total_ms = cast.total_ms();
+        self.current_ms = s.min(self.total_ms);
+        self.mode = Mode::Normal;
+        self.replay.reset(&cast.header);
+        self.replay
+            .seek(&cast.events, &cast.header, self.current_ms)?;
+        Ok(())
+    }
+
+    fn restore_history(
+        &mut self,
+        cast: &mut Cast,
+        events: Vec<Event>,
+        now: Instant,
+    ) -> Result<(), String> {
+        cast.events = events;
+        self.total_ms = cast.total_ms();
+        self.current_ms = self.current_ms.min(self.total_ms);
+        self.replay.reset(&cast.header);
+        self.replay
+            .seek(&cast.events, &cast.header, self.current_ms)?;
+        if self.playing {
+            self.play_anchor_ms = self.current_ms;
+            self.anchor_instant = Some(now);
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
+        if let Some(state) = self.undo_stack.pop() {
+            self.redo_stack.push(UndoState {
+                events: cast.events.clone(),
+            });
+            self.restore_history(cast, state.events, now)?;
+        }
+        Ok(())
+    }
+
+    fn redo(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
+        if let Some(state) = self.redo_stack.pop() {
+            self.undo_stack.push(UndoState {
+                events: cast.events.clone(),
+            });
+            self.restore_history(cast, state.events, now)?;
+        }
+        Ok(())
+    }
+
+    // 播放倍率与跳转步长同步:gap 1000ms 对应 1x
+    pub fn speed(&self) -> f64 {
+        self.gap_ms as f64 / 1000.0
+    }
+
+    fn progress_ms(&self, now: Instant) -> i64 {
+        let anchor = self.anchor_instant.unwrap_or(now);
+        let elapsed_ms = now.duration_since(anchor).as_millis() as f64;
+        self.play_anchor_ms + (elapsed_ms * self.speed()).floor() as i64
+    }
+
+    fn adjust_gap(&mut self, key: char, now: Instant) {
+        if self.playing {
+            // 变速前先把当前位置重新锚定,避免按旧倍率累计的时间产生跳变
+            self.current_ms = self.progress_ms(now).min(self.total_ms);
+            self.play_anchor_ms = self.current_ms;
+            self.anchor_instant = Some(now);
+        }
         match key {
             'j' => {
                 self.gap_ms = (self.gap_ms / 2).max(MIN_GAP_MS);
@@ -100,9 +194,7 @@ impl App {
         if !self.playing {
             return Ok(());
         }
-        let anchor = self.anchor_instant.unwrap_or(now);
-        let elapsed_ms = now.duration_since(anchor).as_millis() as i64;
-        let target_ms = (self.play_anchor_ms + elapsed_ms).min(self.total_ms);
+        let target_ms = self.progress_ms(now).min(self.total_ms);
         self.replay
             .seek(&cast.events, &cast.header, target_ms)?;
         self.current_ms = target_ms;
@@ -118,19 +210,18 @@ impl App {
             return None;
         }
         let next = cast.events.get(self.replay.applied)?;
-        let anchor = self.anchor_instant.unwrap_or(now);
-        let elapsed_ms = now.duration_since(anchor).as_millis() as i64;
-        let current = (self.play_anchor_ms + elapsed_ms).min(self.total_ms);
+        let current = self.progress_ms(now).min(self.total_ms);
         if next.t_ms <= current {
             Some(std::time::Duration::from_millis(0))
         } else {
-            Some(std::time::Duration::from_millis((next.t_ms - current) as u64))
+            let remaining = (next.t_ms - current) as f64 / self.speed();
+            Some(std::time::Duration::from_millis(remaining.ceil() as u64))
         }
     }
 
     pub fn handle_key(
         &mut self,
-        cast: &Cast,
+        cast: &mut Cast,
         code: KeyCodeLike,
         now: Instant,
     ) -> Result<Action, String> {
@@ -174,7 +265,7 @@ impl App {
 
     fn handle_visual_key(
         &mut self,
-        cast: &Cast,
+        cast: &mut Cast,
         code: KeyCodeLike,
         now: Instant,
     ) -> Result<Action, String> {
@@ -191,8 +282,11 @@ impl App {
             }
             KeyCodeLike::Char('j') | KeyCodeLike::Char('k') => {
                 if let KeyCodeLike::Char(c) = code {
-                    self.adjust_gap(c);
+                    self.adjust_gap(c, now);
                 }
+            }
+            KeyCodeLike::Char('d') => {
+                self.cut(cast)?;
             }
             KeyCodeLike::Esc | KeyCodeLike::Char('v') => {
                 self.current_ms = self.cursor_ms;
@@ -206,7 +300,7 @@ impl App {
 
     fn handle_normal_key(
         &mut self,
-        cast: &Cast,
+        cast: &mut Cast,
         code: KeyCodeLike,
         now: Instant,
     ) -> Result<Action, String> {
@@ -232,7 +326,7 @@ impl App {
             }
             KeyCodeLike::Char('j') | KeyCodeLike::Char('k') => {
                 if let KeyCodeLike::Char(c) = code {
-                    self.adjust_gap(c);
+                    self.adjust_gap(c, now);
                 }
             }
             KeyCodeLike::Char('v') => {
@@ -244,6 +338,12 @@ impl App {
                 self.visual_anchor_ms = self.current_ms;
                 self.cursor_ms = self.current_ms;
                 self.mode = Mode::Visual;
+            }
+            KeyCodeLike::Char('u') => {
+                self.undo(cast, now)?;
+            }
+            KeyCodeLike::CtrlR => {
+                self.redo(cast, now)?;
             }
             _ => {}
         }
@@ -266,6 +366,7 @@ impl App {
 pub enum KeyCodeLike {
     Char(char),
     CtrlC,
+    CtrlR,
     Enter,
     Esc,
     Backspace,
@@ -283,25 +384,25 @@ mod tests {
         Cast::parse(Path::new("x.cast"), text).unwrap()
     }
 
-    fn press(app: &mut App, cast: &Cast, like: KeyCodeLike) -> Action {
+    fn press(app: &mut App, cast: &mut Cast, like: KeyCodeLike) -> Action {
         app.handle_key(cast, like, Instant::now()).unwrap()
     }
 
     #[test]
     fn colon_q_enter_quits() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
         assert!(matches!(
-            press(&mut app, &cast, KeyCodeLike::Char(':')),
+            press(&mut app, &mut cast, KeyCodeLike::Char(':')),
             Action::Continue
         ));
         assert_eq!(app.mode, Mode::Command);
         assert!(matches!(
-            press(&mut app, &cast, KeyCodeLike::Char('q')),
+            press(&mut app, &mut cast, KeyCodeLike::Char('q')),
             Action::Continue
         ));
         assert!(matches!(
-            press(&mut app, &cast, KeyCodeLike::Enter),
+            press(&mut app, &mut cast, KeyCodeLike::Enter),
             Action::Quit
         ));
         assert!(app.exit);
@@ -309,11 +410,11 @@ mod tests {
 
     #[test]
     fn esc_cancels_command() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
-        press(&mut app, &cast, KeyCodeLike::Char(':'));
-        press(&mut app, &cast, KeyCodeLike::Char('q'));
-        press(&mut app, &cast, KeyCodeLike::Esc);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('q'));
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.command.is_empty());
         assert!(!app.exit);
@@ -321,79 +422,79 @@ mod tests {
 
     #[test]
     fn h_l_seek_and_clamp() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
         assert_eq!(app.total_ms, 5000);
         assert_eq!(app.current_ms, 0);
 
-        press(&mut app, &cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 1000);
-        press(&mut app, &cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 2000);
-        press(&mut app, &cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
         assert_eq!(app.current_ms, 1000);
 
         for _ in 0..10 {
-            press(&mut app, &cast, KeyCodeLike::Char('h'));
+            press(&mut app, &mut cast, KeyCodeLike::Char('h'));
         }
         assert_eq!(app.current_ms, 0);
 
         for _ in 0..10 {
-            press(&mut app, &cast, KeyCodeLike::Char('l'));
+            press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         }
         assert_eq!(app.current_ms, 5000);
     }
 
     #[test]
     fn j_k_adjust_gap_with_limits() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
         assert_eq!(app.gap_ms, 1000);
 
-        press(&mut app, &cast, KeyCodeLike::Char('j'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
         assert_eq!(app.gap_ms, 500);
-        press(&mut app, &cast, KeyCodeLike::Char('j'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
         assert_eq!(app.gap_ms, 250);
 
         for _ in 0..20 {
-            press(&mut app, &cast, KeyCodeLike::Char('j'));
+            press(&mut app, &mut cast, KeyCodeLike::Char('j'));
         }
         assert_eq!(app.gap_ms, 10);
 
         for _ in 0..40 {
-            press(&mut app, &cast, KeyCodeLike::Char('k'));
+            press(&mut app, &mut cast, KeyCodeLike::Char('k'));
         }
         assert_eq!(app.gap_ms, 3_600_000);
     }
 
     #[test]
     fn visual_select_and_exit() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
-        press(&mut app, &cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 1000);
 
-        press(&mut app, &cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         assert_eq!(app.mode, Mode::Visual);
         assert_eq!(app.visual_range(), Some((1000, 1000, 1000)));
 
-        press(&mut app, &cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.cursor_ms, 2000);
         assert_eq!(app.current_ms, 2000);
         assert_eq!(app.visual_range(), Some((1000, 2000, 2000)));
 
-        press(&mut app, &cast, KeyCodeLike::Char('h'));
-        press(&mut app, &cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
         assert_eq!(app.cursor_ms, 0);
         assert_eq!(app.visual_range(), Some((0, 1000, 0)));
 
         // visual 下空格与 : 被忽略
-        press(&mut app, &cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
         assert!(!app.playing);
-        press(&mut app, &cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
         assert_eq!(app.mode, Mode::Visual);
 
-        press(&mut app, &cast, KeyCodeLike::Esc);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.current_ms, 0);
         assert_eq!(app.visual_range(), None);
@@ -401,24 +502,185 @@ mod tests {
 
     #[test]
     fn visual_pauses_playback() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
-        press(&mut app, &cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
         assert!(app.playing);
-        press(&mut app, &cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         assert!(!app.playing);
         assert_eq!(app.mode, Mode::Visual);
     }
 
     #[test]
     fn seek_while_playing_keeps_playing() {
-        let cast = sample_cast();
+        let mut cast = sample_cast();
         let mut app = App::new(&cast);
-        press(&mut app, &cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
         assert!(app.playing);
-        press(&mut app, &cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert!(app.playing);
         assert_eq!(app.current_ms, 1000);
         assert_eq!(app.play_anchor_ms, 1000);
+    }
+
+    #[test]
+    fn playback_speed_follows_gap() {
+        use std::time::Duration;
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        let t0 = Instant::now();
+        app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        assert!(app.playing);
+        assert_eq!(app.speed(), 1.0);
+
+        app.tick(&cast, t0 + Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(app.current_ms, 500);
+
+        // k 使 gap 翻倍,播放倍率同步变为 2x,并从当前时间连续推进
+        app.handle_key(&mut cast, KeyCodeLike::Char('k'), t0 + Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(app.gap_ms, 2000);
+        assert_eq!(app.speed(), 2.0);
+        assert_eq!(app.current_ms, 500);
+        app.tick(&cast, t0 + Duration::from_millis(1000))
+            .unwrap();
+        assert_eq!(app.current_ms, 1500);
+
+        // j 使 gap 减半,播放倍率回到 1x
+        app.handle_key(&mut cast, KeyCodeLike::Char('j'), t0 + Duration::from_millis(1000))
+            .unwrap();
+        assert_eq!(app.gap_ms, 1000);
+        assert_eq!(app.speed(), 1.0);
+        app.tick(&cast, t0 + Duration::from_millis(1500))
+            .unwrap();
+        assert_eq!(app.current_ms, 2000);
+    }
+
+    fn timeline_cast() -> Cast {
+        let text = concat!(
+            "{\"version\":3,\"term\":{\"cols\":20,\"rows\":4}}\n",
+            "[0, \"o\", \"a\\r\\n\"]\n",
+            "[0.5, \"o\", \"b\\r\\n\"]\n",
+            "[0.5, \"o\", \"c\\r\\n\"]\n",
+            "[0.5, \"o\", \"d\\r\\n\"]\n",
+            "[0.5, \"o\", \"e\\r\\n\"]\n",
+        );
+        Cast::parse(Path::new("x.cast"), text).unwrap()
+    }
+
+    #[test]
+    fn visual_cut_compresses_timeline_and_undo_redo() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        assert_eq!(app.total_ms, 2000);
+
+        // 跳到 1000,进入 visual,再选到 2000,剪切
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.visual_range(), Some((1000, 2000, 2000)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.total_ms, 1000);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.redo_stack.is_empty());
+        let cut_events = cast.events.clone();
+        assert_ne!(cut_events, original_events);
+
+        // 撤销恢复原事件与总时长
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, original_events);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 1000);
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(app.redo_stack.len(), 1);
+
+        // 重做恢复剪切结果
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, cut_events);
+        assert_eq!(app.total_ms, 1000);
+        assert_eq!(app.current_ms, 1000);
+
+        // 多次交替后仍一致
+        for _ in 0..3 {
+            press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+            assert_eq!(cast.events, original_events);
+            press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+            assert_eq!(cast.events, cut_events);
+        }
+    }
+
+    #[test]
+    fn empty_selection_cut_is_noop() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(cast.events, original_events);
+        assert_eq!(app.total_ms, 2000);
+        assert!(app.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn undo_redo_ignored_in_visual_and_command() {
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(app.mode, Mode::Visual);
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(app.mode, Mode::Command);
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn cut_rebuilds_snapshots_and_seek_matches_fresh() {
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        // 先触发一次旧时间线的快照构建
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert!(!app.replay.snapshots.is_empty());
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.total_ms, 1000);
+
+        // 剪切后快照来自新时间线,任意时间点帧与从头回放一致
+        for t in [0, 500, 1000] {
+            app.current_ms = t;
+            app.replay
+                .seek(&cast.events, &cast.header, t)
+                .unwrap();
+            let mut fresh = Replay::new(&cast);
+            fresh.seek(&cast.events, &cast.header, t).unwrap();
+            assert_eq!(app.replay.vt.dump(), fresh.vt.dump());
+            assert_eq!(app.replay.vt.size(), fresh.vt.size());
+            assert_eq!(app.replay.vt.cursor(), fresh.vt.cursor());
+        }
+        assert!(app
+            .replay
+            .snapshots
+            .iter()
+            .all(|s| s.applied <= cast.events.len()));
     }
 }

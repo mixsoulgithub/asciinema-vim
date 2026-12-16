@@ -1,5 +1,6 @@
 mod app;
 mod cast;
+mod cut;
 mod render;
 mod replay;
 
@@ -50,10 +51,12 @@ fn install_panic_hook() {
 }
 
 fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-    {
-        return KeyCodeLike::CtrlC;
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => KeyCodeLike::CtrlC,
+            KeyCode::Char('r') | KeyCode::Char('R') => KeyCodeLike::CtrlR,
+            _ => KeyCodeLike::Other,
+        };
     }
     match key.code {
         KeyCode::Char(c) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
@@ -72,7 +75,7 @@ fn run() -> Result<(), String> {
         return Err(format!("usage: {} <file.cast>", args[0]));
     }
     let path = PathBuf::from(&args[1]);
-    let cast = Cast::load(&path)?;
+    let mut cast = Cast::load(&path)?;
 
     install_panic_hook();
     let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup failed: {}", e))?;
@@ -104,7 +107,7 @@ fn run() -> Result<(), String> {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let like = key_to_like(key);
                     let action = app
-                        .handle_key(&cast, like, Instant::now())
+                        .handle_key(&mut cast, like, Instant::now())
                         .map_err(|e| format!("replay error: {}", e))?;
                     if matches!(action, app::Action::Quit) {
                         break;
