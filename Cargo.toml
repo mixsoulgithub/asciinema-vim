@@ -11,7 +11,7 @@ categories = ["command-line-utilities"]
 exclude = ["/local", "/.nvim"]
 
 [dependencies]
-avt = "0.18.0"
+avt = { path = "vendor/avt" }
 crossterm = "0.29"
 serde_json = "1"
 

@@ -48,7 +48,7 @@ Cutting removes events in the range, shifts later events earlier, and inserts sy
 
 ## Search
 
-Press `/` in normal mode to enter a literal search pattern. The pattern is case-sensitive and matches within a single rendered screen row; wide character tails are skipped and styled text matches by its rendered characters. Empty input cancels the prompt.
+Press `/` in normal mode to enter a literal search pattern. The pattern is case-sensitive and matches within a logical line: soft-wrapped physical rows are joined without a separator, while hard newlines still separate logical lines so a single-line pattern cannot cross them. Wide character tails are skipped and styled text matches by its rendered characters. Empty input cancels the prompt.
 
 `Enter` scans the whole timeline and caches every hit time where the total number of pattern occurrences on the screen increases after all events at that timestamp are applied. In normal mode it jumps to the first hit after the current time. Pressing `n` and `N` only navigates the cached hit list backward and forward in time; it does not mutate events or history. Search pauses playback and does not wrap at either end. A failed search leaves the current frame and time unchanged and shows `E: pattern not found`.
 

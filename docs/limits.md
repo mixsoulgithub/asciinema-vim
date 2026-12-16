@@ -7,7 +7,7 @@
 - Undo and redo store full event sequence clones, with no history size limit.
 - Playback speed is tied to the gap setting rather than being an independent control.
 - Editing is keyboard-only; there is no mouse support.
-- Search is literal, case-sensitive, single-line, and non-wrapping; it does not support regular expressions, ignorecase/smartcase, or match highlighting. Visual-mode search is limited to the selected time section.
+- Search is literal, case-sensitive, and non-wrapping across the timeline; it does not support regular expressions, ignorecase/smartcase, or match highlighting. Patterns match logical lines across soft wraps but not across hard newlines. Visual-mode search is limited to the selected time section.
 - Search runs synchronously and cannot be cancelled midway through a long scan.
 - Cutting writes only to memory until `:w` or `:wq` is used.
 - The curl installer supports Linux x86_64 and macOS x86_64/arm64. Windows archives are available on the releases page.
