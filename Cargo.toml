@@ -1,0 +1,9 @@
+[package]
+name = "asciinema-vim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+avt = "0.18.0"
+crossterm = "0.29"
+serde_json = "1"

@@ -1,0 +1,13 @@
+{"version":3,"term":{"cols":80,"rows":20}}
+[0.0,"o","asciinema cast v3 demo (80x20)\r\n"]
+[0.4,"o","\u001b[1mBold\u001b[0m  \u001b[2mFaint\u001b[0m  \u001b[3mItalic\u001b[0m  \u001b[4mUnderline\u001b[0m  \u001b[7mInverse\u001b[0m\r\n"]
+[0.4,"o","\u001b[31mRed\u001b[0m \u001b[32mGreen\u001b[0m \u001b[33mYellow\u001b[0m \u001b[34mBlue\u001b[0m \u001b[35mMagenta\u001b[0m \u001b[36mCyan\u001b[0m\r\n"]
+[0.4,"o","\u001b[91mBright red\u001b[0m \u001b[92mBright green\u001b[0m \u001b[94mBright blue\u001b[0m\r\n"]
+[0.4,"o","\u001b[38;5;208m256 color orange\u001b[0m  \u001b[48;5;24mbackground\u001b[0m\r\n"]
+[0.4,"o","\u001b[38;2;10;200;30mRGB truecolor\u001b[0m\r\n"]
+[0.4,"o","\u5bbd\u5b57\u7b26: \u4e2d\u6587\u6d4b\u8bd5\u3000\u5168\u89d2\u7a7a\u683c  mixed width\r\n"]
+[0.4,"o","\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510\r\n\u2502 box ok   \u2502\r\n\u2514\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2518\r\n"]
+[0.6,"o","\u001b[2J\u001b[H"]
+[0.1,"o","\u001b[1;32mScreen cleared at 3.5s\u001b[0m\r\n"]
+[0.5,"o","Playback ends at 5.0s.\r\n"]
+[1.0,"o","\u001b[1;33mDone.\u001b[0m\r\n"]
