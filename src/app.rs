@@ -40,6 +40,8 @@ pub struct App {
     pub replay: Replay,
     pub undo_stack: Vec<UndoState>,
     pub redo_stack: Vec<UndoState>,
+    // 底栏临时消息,下一次按键后清除
+    pub message: Option<String>,
     pub exit: bool,
 }
 
@@ -59,6 +61,7 @@ impl App {
             replay: Replay::new(cast),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            message: None,
             exit: false,
         }
     }
@@ -225,27 +228,44 @@ impl App {
         code: KeyCodeLike,
         now: Instant,
     ) -> Result<Action, String> {
+        // 下一次按键后恢复普通底栏
+        self.message = None;
         if code == KeyCodeLike::CtrlC {
             self.exit = true;
             return Ok(Action::Quit);
         }
 
         match self.mode {
-            Mode::Command => self.handle_command_key(code),
+            Mode::Command => self.handle_command_key(cast, code),
             Mode::Visual => self.handle_visual_key(cast, code, now),
             Mode::Normal => self.handle_normal_key(cast, code, now),
         }
     }
 
-    fn handle_command_key(&mut self, code: KeyCodeLike) -> Result<Action, String> {
+    fn handle_command_key(&mut self, cast: &Cast, code: KeyCodeLike) -> Result<Action, String> {
         match code {
             KeyCodeLike::Enter => {
                 let cmd = self.command.trim().to_string();
                 self.command.clear();
                 self.mode = Mode::Normal;
-                if cmd == "q" {
-                    self.exit = true;
-                    return Ok(Action::Quit);
+                match cmd.as_str() {
+                    "q" => {
+                        self.exit = true;
+                        return Ok(Action::Quit);
+                    }
+                    "w" => {
+                        if let Err(e) = cast.save() {
+                            self.message = Some(e);
+                        }
+                    }
+                    "wq" => match cast.save() {
+                        Ok(()) => {
+                            self.exit = true;
+                            return Ok(Action::Quit);
+                        }
+                        Err(e) => self.message = Some(e),
+                    },
+                    _ => self.message = Some("unknown command".to_string()),
                 }
             }
             KeyCodeLike::Esc => {
@@ -256,7 +276,10 @@ impl App {
                 self.command.pop();
             }
             KeyCodeLike::Char(c) => {
-                self.command.push(c);
+                // 命令行只接受 ASCII 可见字符
+                if c.is_ascii_graphic() || c == ' ' {
+                    self.command.push(c);
+                }
             }
             _ => {}
         }
@@ -682,5 +705,162 @@ mod tests {
             .snapshots
             .iter()
             .all(|s| s.applied <= cast.events.len()));
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "asciinema_vim_app_{}_{}_{}",
+            tag,
+            std::process::id(),
+            unique
+        ))
+    }
+
+    #[test]
+    fn command_unknown_sets_message_and_next_key_clears() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        for c in "bad".chars() {
+            press(&mut app, &mut cast, KeyCodeLike::Char(c));
+        }
+        let action = press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(matches!(action, Action::Continue));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.message.as_deref(), Some("unknown command"));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert!(app.message.is_none());
+        assert_eq!(app.current_ms, 1000);
+    }
+
+    #[test]
+    fn command_accepts_only_ascii_visible_chars() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('\u{4e2d}'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('\u{1}'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('q'));
+        assert_eq!(app.command, "wq");
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.command.is_empty());
+    }
+
+    #[test]
+    fn save_command_after_cut_and_undo_roundtrips() {
+        let path = temp_path("cut_save.cast");
+        let initial = timeline_cast();
+        std::fs::write(&path, initial.to_v3_string().unwrap()).unwrap();
+        let mut cast = Cast::load(&path).unwrap();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+
+        // 剪切 [1000,2000]
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.total_ms, 1000);
+
+        // :w 保存
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        let action = press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(matches!(action, Action::Continue));
+        assert!(app.message.is_none());
+        let saved_events = cast.events.clone();
+        let reloaded = Cast::load(&path).unwrap();
+        assert_eq!(reloaded.events, saved_events);
+        assert_eq!(reloaded.header.raw, cast.header.raw);
+
+        // 读回后各时间点帧与原内存状态一致
+        for t in [0, 500, 1000] {
+            let mut in_mem = Replay::new(&cast);
+            in_mem.seek(&cast.events, &cast.header, t).unwrap();
+            let mut from_disk = Replay::new(&reloaded);
+            from_disk
+                .seek(&reloaded.events, &reloaded.header, t)
+                .unwrap();
+            assert_eq!(in_mem.vt.dump(), from_disk.vt.dump());
+            assert_eq!(in_mem.vt.size(), from_disk.vt.size());
+            assert_eq!(in_mem.vt.cursor(), from_disk.vt.cursor());
+        }
+
+        // u 撤销后再保存,文件恢复原始事件
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, original_events);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        let reloaded_undo = Cast::load(&path).unwrap();
+        assert_eq!(reloaded_undo.events, original_events);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wq_saves_and_exits_while_q_does_not_write() {
+        let path = temp_path("wq.cast");
+        let initial = timeline_cast();
+        let text = initial.to_v3_string().unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let mut cast = Cast::load(&path).unwrap();
+
+        // 修改内存后 :q 退出不应写盘
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('q'));
+        let action = press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(matches!(action, Action::Quit));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // :wq 保存成功后退出
+        let mut app2 = App::new(&cast);
+        press(&mut app2, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app2, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app2, &mut cast, KeyCodeLike::Char('q'));
+        let action = press(&mut app2, &mut cast, KeyCodeLike::Enter);
+        assert!(matches!(action, Action::Quit));
+        let reloaded = Cast::load(&path).unwrap();
+        assert_eq!(reloaded.events, cast.events);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_failure_shows_temporary_message() {
+        let dir = temp_path("save_fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = sample_cast();
+        cast.path = dir.clone();
+        let mut app = App::new(&cast);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        let action = press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(matches!(action, Action::Continue));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app
+            .message
+            .as_deref()
+            .map(|m| m.contains("save failed"))
+            .unwrap_or(false));
+        assert!(!app.exit);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert!(app.message.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -140,6 +140,7 @@ fn draw<W: Write>(
         None
     };
     let visual = app.visual_range();
+    let message = app.message.as_deref();
     renderer.render(
         out,
         &app.replay.vt,
@@ -151,6 +152,7 @@ fn draw<W: Write>(
         app.total_ms,
         command,
         visual,
+        message,
     )?;
     out.flush()
 }

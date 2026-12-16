@@ -65,6 +65,7 @@ impl Renderer {
         total_ms: i64,
         command: Option<&str>,
         visual: Option<(i64, i64, i64)>,
+        message: Option<&str>,
     ) -> std::io::Result<()> {
         let (vt_cols, vt_rows) = vt.size();
         let layout_changed = match &self.prev_layout {
@@ -168,9 +169,9 @@ impl Renderer {
         self.prev_grid = new_grid;
 
         // 底栏固定占用宿主最后一行
-        let bottom = match (command, visual) {
-            (Some(cmd), _) => format!(":{}", cmd).chars().take(host_cols).collect::<String>(),
-            (None, Some((start_ms, end_ms, cursor_ms))) => format_visual_line(
+        let bottom = match (command, visual, message) {
+            (Some(cmd), _, _) => format!(":{}", cmd).chars().take(host_cols).collect::<String>(),
+            (None, Some((start_ms, end_ms, cursor_ms)), _) => format_visual_line(
                 path,
                 gap_seconds,
                 start_ms,
@@ -179,7 +180,10 @@ impl Renderer {
                 total_ms,
                 host_cols,
             ),
-            (None, None) => format_bottom_line(path, gap_seconds, current_ms, total_ms, host_cols),
+            (None, None, Some(msg)) => format_message_line(msg, host_cols),
+            (None, None, None) => {
+                format_bottom_line(path, gap_seconds, current_ms, total_ms, host_cols)
+            }
         };
         if self.prev_bottom.as_deref() != Some(bottom.as_str()) || layout_changed {
             if host_rows > 0 {
@@ -324,6 +328,11 @@ fn format_visual_line(
     raw.chars().take(host_cols).collect()
 }
 
+fn format_message_line(message: &str, host_cols: usize) -> String {
+    let raw = format!("E: {}", message);
+    raw.chars().take(host_cols).collect()
+}
+
 fn display_path(path: &Path) -> String {
     if let Ok(home) = std::env::var("HOME") {
         let home_path = Path::new(&home);
@@ -399,5 +408,12 @@ mod tests {
             20,
         );
         assert_eq!(line.chars().count(), 20);
+    }
+
+    #[test]
+    fn message_line_format_and_truncate() {
+        assert_eq!(format_message_line("unknown command", 80), "E: unknown command");
+        let line = format_message_line("save failed: permission denied", 12);
+        assert_eq!(line, "E: save fail");
     }
 }

@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -151,6 +152,75 @@ impl Cast {
             trailing_comments,
         })
     }
+
+    // 序列化为 asciicast v3 文本
+    pub fn to_v3_string(&self) -> Result<String, String> {
+        let mut out = String::new();
+        out.push_str(&self.header.raw);
+        out.push('\n');
+
+        let mut prev_ms = 0i64;
+        for event in &self.events {
+            if event.t_ms < prev_ms {
+                return Err(format!(
+                    "timestamp moved backwards: {} < {}",
+                    event.t_ms, prev_ms
+                ));
+            }
+            for comment in &event.comments_before {
+                out.push_str(comment);
+                out.push('\n');
+            }
+            let secs = (event.t_ms - prev_ms) as f64 / 1000.0;
+            let code = serde_json::to_string(&event.code)
+                .map_err(|e| format!("cannot serialize code: {}", e))?;
+            let data = serde_json::to_string(&event.data)
+                .map_err(|e| format!("cannot serialize data: {}", e))?;
+            out.push_str(&format!("[{:.3}, {}, {}]\n", secs, code, data));
+            prev_ms = event.t_ms;
+        }
+
+        for comment in &self.trailing_comments {
+            out.push_str(comment);
+            out.push('\n');
+        }
+
+        Ok(out)
+    }
+
+    // 原子写回 cast.path:同目录临时文件写入并 flush,再 rename 覆盖
+    pub fn save(&self) -> Result<(), String> {
+        let content = self.to_v3_string()?;
+        let path = &self.path;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| format!("invalid path: {}", path.display()))?
+            .to_string_lossy();
+        let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, std::process::id()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("save failed: {}", e));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("save failed: {}", e));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -225,5 +295,86 @@ mod tests {
         let cast = Cast::parse(Path::new("x.cast"), &text).unwrap();
         assert!(cast.events.is_empty());
         assert_eq!(cast.total_ms(), 0);
+    }
+
+    #[test]
+    fn v3_roundtrip_preserves_all_fields() {
+        let raw_header = r#"{"version":3,"term":{"cols":80,"rows":20},"title":"demo","env":{"TERM":"xterm"}}"#;
+        let text = format!(
+            "{}\n# first\n# second\n[0.125, \"o\", \"\\u001b[31m\u{4e2d}\u{6587}\\u001b[0m\\r\\n\"]\n[0.250, \"i\", \"input\\nline\"]\n[0, \"m\", \"{{}}\"]\n[0.500, \"r\", \"40x10\"]\n[0.100, \"x\", \"\\\"quoted\\\"\\\\\"]\n[0.025, \"zz\", \"unknown\"]\n# trailing1\n# trailing2\n",
+            raw_header
+        );
+        let original = Cast::parse(Path::new("x.cast"), &text).unwrap();
+        let serialized = original.to_v3_string().unwrap();
+        assert!(serialized.ends_with('\n'));
+        assert!(serialized.contains("[0.125, \"o\""));
+
+        let reloaded = Cast::parse(Path::new("x.cast"), &serialized).unwrap();
+        assert_eq!(reloaded.header.raw, raw_header);
+        assert_eq!(reloaded.events, original.events);
+        assert_eq!(reloaded.trailing_comments, original.trailing_comments);
+        assert!(reloaded.events.iter().any(|e| e.code == "zz"));
+    }
+
+    fn temp_file_path(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "asciinema_vim_{}_{}_{}.cast",
+            tag,
+            std::process::id(),
+            unique
+        ))
+    }
+
+    #[test]
+    fn save_writes_atomically_and_reloads() {
+        let path = temp_file_path("save_ok");
+        let original_text = format!(
+            "{}\n# c1\n[0.100, \"o\", \"hello\"]\n[0.200, \"x\", \"\"]\n",
+            header()
+        );
+        std::fs::write(&path, &original_text).unwrap();
+
+        let cast = Cast::parse(&path, &original_text).unwrap();
+        cast.save().unwrap();
+
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        let reloaded = Cast::parse(&path, &saved_text).unwrap();
+        assert_eq!(reloaded.header.raw, cast.header.raw);
+        assert_eq!(reloaded.events, cast.events);
+        assert_eq!(reloaded.trailing_comments, cast.trailing_comments);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_failure_keeps_original_and_cleans_temp() {
+        let dir = temp_file_path("save_fail_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 目标路径是目录,rename 会失败;目录内原有内容应保持不变
+        let target = dir.join("target.cast");
+        std::fs::create_dir(&target).unwrap();
+        let inner = target.join("keep.txt");
+        std::fs::write(&inner, "keep").unwrap();
+
+        let text = format!("{}\n[0.1, \"o\", \"a\"]\n", header());
+        let mut cast = Cast::parse(&target, &text).unwrap();
+        cast.path = target.clone();
+
+        let err = cast.save().unwrap_err();
+        assert!(err.contains("save failed"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read_to_string(&inner).unwrap(), "keep");
+
+        // 临时文件已被删除,只剩目标目录
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["target.cast".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
