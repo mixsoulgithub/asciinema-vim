@@ -92,7 +92,7 @@ The command input accepts ASCII visible characters only. Save errors are shown t
 
 ## Release notes
 
-See [CHANGELOG.md](CHANGELOG.md).
+See [CHANGELOG.md](CHANGELOG.md). Maintainers cut releases with `scripts/release`; see [RELEASING.md](RELEASING.md).
 
 ## License
 

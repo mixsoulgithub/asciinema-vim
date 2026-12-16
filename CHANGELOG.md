@@ -15,3 +15,5 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 - undo and redo cuts with u and Ctrl+R
 - save atomically back to asciicast v3 with :w, :q and :wq
 - include an 80x20 example cast and automated tests
+
+[0.1.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.1.0
