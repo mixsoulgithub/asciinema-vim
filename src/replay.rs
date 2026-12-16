@@ -13,6 +13,12 @@ pub struct Snapshot {
     pub dump: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct EventEffect {
+    pub changed_lines: Vec<usize>,
+    pub rebuild_all: bool,
+}
+
 pub struct Replay {
     pub vt: Vt,
     // 当前 vt 对应已应用事件数
@@ -25,23 +31,28 @@ pub struct Replay {
     pub bytes_since: usize,
     pub events_since: usize,
     pub t_since_ms: i64,
+    // 当前屏幕每行渲染后的文本,用于搜索
+    pub row_text: Vec<String>,
 }
 
 impl Replay {
     pub fn new(cast: &Cast) -> Replay {
-        Replay {
-            vt: new_vt(cast.header.cols, cast.header.rows),
+        let vt = new_vt(cast.header.cols, cast.header.rows);
+        let mut replay = Replay {
+            vt,
             applied: 0,
             t_ms: 0,
             snapshots: Vec::new(),
             bytes_since: 0,
             events_since: 0,
             t_since_ms: 0,
-        }
+            row_text: Vec::new(),
+        };
+        replay.rebuild_row_text();
+        replay
     }
 
     // 从 0 重置全部状态,供剪切或撤销后使用
-    #[allow(dead_code)]
     pub fn reset(&mut self, header: &Header) {
         self.vt = new_vt(header.cols, header.rows);
         self.applied = 0;
@@ -50,6 +61,7 @@ impl Replay {
         self.bytes_since = 0;
         self.events_since = 0;
         self.t_since_ms = 0;
+        self.rebuild_row_text();
     }
 
     // 删除所有 applied >= 该值的快照
@@ -88,6 +100,7 @@ impl Replay {
             self.bytes_since = 0;
             self.events_since = 0;
             self.t_since_ms = 0;
+            self.rebuild_row_text();
         } else {
             self.snapshots.clear();
             self.vt = new_vt(header.cols, header.rows);
@@ -96,40 +109,64 @@ impl Replay {
             self.bytes_since = 0;
             self.events_since = 0;
             self.t_since_ms = 0;
+            self.rebuild_row_text();
         }
 
         self.feed_to(events, target_applied)
     }
 
+    // 向后推进一个事件并返回变化行
+    pub fn apply_next(&mut self, events: &[Event]) -> Result<EventEffect, String> {
+        if self.applied >= events.len() {
+            return Err("no event to apply".to_string());
+        }
+        let idx = self.applied;
+        let event = &events[idx];
+
+        let last_snapshot_t = self
+            .snapshots
+            .iter()
+            .rev()
+            .find(|s| s.applied <= self.applied)
+            .map(|s| s.t_ms)
+            .unwrap_or(0);
+
+        let effect = apply_event(&mut self.vt, event, idx)?;
+        self.applied += 1;
+        self.t_ms = event.t_ms;
+        self.refresh_row_text(&effect);
+
+        if event.code == "o" {
+            self.bytes_since += event.data.len();
+        }
+        self.events_since += 1;
+        self.t_since_ms = event.t_ms - last_snapshot_t;
+
+        if self.t_since_ms >= 1000 || self.bytes_since >= 262144 || self.events_since >= 1000 {
+            self.record_snapshot();
+        }
+
+        Ok(effect)
+    }
+
     fn feed_to(&mut self, events: &[Event], target_applied: usize) -> Result<(), String> {
         while self.applied < target_applied {
-            let idx = self.applied;
-            let event = &events[idx];
-
-            let last_snapshot_t = self
-                .snapshots
-                .iter()
-                .rev()
-                .find(|s| s.applied <= self.applied)
-                .map(|s| s.t_ms)
-                .unwrap_or(0);
-
-            apply_event(&mut self.vt, event, idx)?;
-            self.applied += 1;
-            self.t_ms = event.t_ms;
-
-            if event.code == "o" {
-                self.bytes_since += event.data.len();
-            }
-            self.events_since += 1;
-            self.t_since_ms = event.t_ms - last_snapshot_t;
-
-            if self.t_since_ms >= 1000 || self.bytes_since >= 262144 || self.events_since >= 1000
-            {
-                self.record_snapshot();
-            }
+            self.apply_next(events)?;
         }
         Ok(())
+    }
+
+    fn rebuild_row_text(&mut self) {
+        self.row_text = row_text_of_vt(&self.vt);
+    }
+
+    fn refresh_row_text(&mut self, effect: &EventEffect) {
+        refresh_row_text(
+            &mut self.row_text,
+            &self.vt,
+            &effect.changed_lines,
+            effect.rebuild_all,
+        );
     }
 
     fn record_snapshot(&mut self) {
@@ -141,34 +178,88 @@ impl Replay {
             rows,
             dump: self.vt.dump(),
         };
-        self.snapshots.push(snapshot);
+        let pos = self.snapshots.partition_point(|s| s.applied < self.applied);
+        if pos >= self.snapshots.len() || self.snapshots[pos].applied != self.applied {
+            self.snapshots.insert(pos, snapshot);
+        }
         self.bytes_since = 0;
         self.events_since = 0;
         self.t_since_ms = 0;
     }
 }
 
-fn new_vt(cols: usize, rows: usize) -> Vt {
+pub(crate) fn new_vt(cols: usize, rows: usize) -> Vt {
     Vt::builder()
         .size(cols, rows)
         .scrollback_limit(0)
         .build()
 }
 
-fn apply_event(vt: &mut Vt, event: &Event, idx: usize) -> Result<(), String> {
+pub(crate) fn row_text_of_line(vt: &Vt, row: usize) -> String {
+    let mut text = String::new();
+    for cell in vt.line(row).cells() {
+        if cell.width() == 0 {
+            continue;
+        }
+        text.push(cell.char());
+    }
+    text
+}
+
+pub(crate) fn row_text_of_vt(vt: &Vt) -> Vec<String> {
+    let (_, rows) = vt.size();
+    (0..rows).map(|row| row_text_of_line(vt, row)).collect()
+}
+
+pub(crate) fn refresh_row_text(
+    rows: &mut Vec<String>,
+    vt: &Vt,
+    changed_lines: &[usize],
+    rebuild_all: bool,
+) {
+    let (_, row_count) = vt.size();
+    if rebuild_all || rows.len() != row_count {
+        *rows = row_text_of_vt(vt);
+        return;
+    }
+    let mut seen = vec![false; rows.len()];
+    for &row in changed_lines {
+        if row < rows.len() && !seen[row] {
+            seen[row] = true;
+            rows[row] = row_text_of_line(vt, row);
+        }
+    }
+}
+
+pub(crate) fn apply_event(
+    vt: &mut Vt,
+    event: &Event,
+    idx: usize,
+) -> Result<EventEffect, String> {
     match event.code.as_str() {
         "o" => {
-            vt.feed_str(&event.data);
+            let lines = vt.feed_str(&event.data).lines;
+            Ok(EventEffect {
+                changed_lines: lines,
+                rebuild_all: false,
+            })
         }
         "r" => {
             let (cols, rows) = parse_size(&event.data)
                 .map_err(|e| format!("event {}: invalid resize data {:?}: {}", idx, event.data, e))?;
-            vt.resize(cols, rows);
+            let old_size = vt.size();
+            let lines = vt.resize(cols, rows).lines;
+            Ok(EventEffect {
+                changed_lines: lines,
+                rebuild_all: old_size != (cols, rows),
+            })
         }
         // i / m / x 以及未知 code 不改变虚拟终端
-        _ => {}
+        _ => Ok(EventEffect {
+            changed_lines: Vec::new(),
+            rebuild_all: false,
+        }),
     }
-    Ok(())
 }
 
 fn parse_size(data: &str) -> Result<(usize, usize), String> {
@@ -390,5 +481,38 @@ mod tests {
         }
         // 确认测试过程确实产生过快照
         assert!(!replay.snapshots.is_empty());
+    }
+
+    #[test]
+    fn row_text_handles_wide_unicode_spaces_and_resize() {
+        let cast = parse(concat!(
+            "[0.1, \"o\", \"A\\u4e2dB\\r\\n\"]\n",
+            "[0.1, \"o\", \"   \\r\\n\"]\n",
+            "[0.1, \"r\", \"6x2\"]\n",
+            "[0.1, \"o\", \"X\"]\n",
+        ));
+
+        let mut replay = Replay::new(&cast);
+        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+
+        replay.seek(&cast.events, &cast.header, 100).unwrap();
+        // 宽字符尾格跳过,其余按列拼接
+        assert_eq!(replay.row_text[0], "A\u{4e2d}B      ");
+        assert_eq!(replay.row_text[1], "          ");
+        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+
+        replay.seek(&cast.events, &cast.header, 200).unwrap();
+        // 空格行保持全空格
+        assert_eq!(replay.row_text[1], "          ");
+        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+
+        replay.seek(&cast.events, &cast.header, 400).unwrap();
+        assert_eq!(replay.vt.size(), (6, 2));
+        assert_eq!(replay.row_text.len(), 2);
+        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+
+        // 回退到快照/小尺寸后仍保持一致
+        replay.seek(&cast.events, &cast.header, 100).unwrap();
+        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
     }
 }

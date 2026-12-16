@@ -3,6 +3,7 @@ mod cast;
 mod cut;
 mod render;
 mod replay;
+mod search;
 
 use app::{App, KeyCodeLike};
 use cast::Cast;
@@ -152,6 +153,12 @@ fn draw<W: Write>(
     } else {
         None
     };
+    let search = if app.mode == app::Mode::Search {
+        Some(app.search_input.as_str())
+    } else {
+        None
+    };
+    let search_info = app.search_indicator();
     let visual = app.visual_range();
     let message = app.message.as_deref();
     renderer.render(
@@ -164,6 +171,8 @@ fn draw<W: Write>(
         app.current_ms,
         app.total_ms,
         command,
+        search,
+        search_info,
         visual,
         message,
     )?;

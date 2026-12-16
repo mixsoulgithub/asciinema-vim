@@ -46,6 +46,18 @@ Cutting removes events in the range, shifts later events earlier, and inserts sy
 
 `u` undoes the last cut and `Ctrl+R` redoes it. Visual and command modes ignore both keys.
 
+## Search
+
+Press `/` in normal mode to enter a literal search pattern. The pattern is case-sensitive and matches within a single rendered screen row; wide character tails are skipped and styled text matches by its rendered characters. Empty input cancels the prompt.
+
+`Enter` scans the whole timeline and caches every hit time where the total number of pattern occurrences on the screen increases after all events at that timestamp are applied. In normal mode it jumps to the first hit after the current time. Pressing `n` and `N` only navigates the cached hit list backward and forward in time; it does not mutate events or history. Search pauses playback and does not wrap at either end. A failed search leaves the current frame and time unchanged and shows `E: pattern not found`.
+
+The bottom bar shows the hit list size and current hit index, for example `[2/3]`, or `[-/3]` when the current time is not a hit time.
+
+In visual mode, `/` searches only the selected time section `[start, end]`. The visual anchor stays fixed, the cursor moves to the first hit in the section, and `n`/`N` move the cursor among hits in that section while remaining in visual mode, so the selected time range can be cut with `d`.
+
+The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`.
+
 ## Saving
 
 Press `:` from normal mode:

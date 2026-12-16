@@ -64,6 +64,8 @@ impl Renderer {
         current_ms: i64,
         total_ms: i64,
         command: Option<&str>,
+        search: Option<&str>,
+        search_info: Option<(Option<usize>, usize)>,
         visual: Option<(i64, i64, i64)>,
         message: Option<&str>,
     ) -> std::io::Result<()> {
@@ -169,9 +171,14 @@ impl Renderer {
         self.prev_grid = new_grid;
 
         // 底栏固定占用宿主最后一行
-        let bottom = match (command, visual, message) {
-            (Some(cmd), _, _) => format!(":{}", cmd).chars().take(host_cols).collect::<String>(),
-            (None, Some((start_ms, end_ms, cursor_ms)), _) => format_visual_line(
+        let bottom = match (command, search, visual, message) {
+            (Some(cmd), _, _, _) => format!(":{}", cmd).chars().take(host_cols).collect::<String>(),
+            (None, Some(query), _, _) => format!("/{}", query)
+                .chars()
+                .take(host_cols)
+                .collect::<String>(),
+            (None, None, _, Some(msg)) => format_message_line(msg, host_cols),
+            (None, None, Some((start_ms, end_ms, cursor_ms)), _) => format_visual_line(
                 path,
                 gap_seconds,
                 start_ms,
@@ -179,11 +186,16 @@ impl Renderer {
                 cursor_ms,
                 total_ms,
                 host_cols,
+                search_info,
             ),
-            (None, None, Some(msg)) => format_message_line(msg, host_cols),
-            (None, None, None) => {
-                format_bottom_line(path, gap_seconds, current_ms, total_ms, host_cols)
-            }
+            (None, None, None, None) => format_bottom_line(
+                path,
+                gap_seconds,
+                current_ms,
+                total_ms,
+                host_cols,
+                search_info,
+            ),
         };
         if self.prev_bottom.as_deref() != Some(bottom.as_str()) || layout_changed {
             if host_rows > 0 {
@@ -290,17 +302,27 @@ fn format_bottom_line(
     current_ms: i64,
     total_ms: i64,
     host_cols: usize,
+    search_info: Option<(Option<usize>, usize)>,
 ) -> String {
     let path_text = display_path(path);
     let cur_ms = current_ms.min(total_ms).max(0);
-    let raw = format!(
+    let mut raw = format!(
         "{}    {}    {:.3}s/{:.3}s",
         path_text,
         format_gap(gap_seconds),
         cur_ms as f64 / 1000.0,
         total_ms as f64 / 1000.0
     );
+    raw.push_str(&search_suffix(search_info));
     raw.chars().take(host_cols).collect()
+}
+
+fn search_suffix(search_info: Option<(Option<usize>, usize)>) -> String {
+    match search_info {
+        Some((Some(index), total)) => format!("    [{}/{}]", index + 1, total),
+        Some((None, total)) => format!("    [-/{}]", total),
+        None => String::new(),
+    }
 }
 
 fn format_visual_line(
@@ -311,11 +333,12 @@ fn format_visual_line(
     cursor_ms: i64,
     total_ms: i64,
     host_cols: usize,
+    search_info: Option<(Option<usize>, usize)>,
 ) -> String {
     let path_text = display_path(path);
     let len_ms = (end_ms - start_ms).max(0);
     let cur_ms = cursor_ms.min(total_ms).max(0);
-    let raw = format!(
+    let mut raw = format!(
         "{}    {}    [{:.3}s-{:.3}s] {:.3}s    {:.3}s/{:.3}s",
         path_text,
         format_gap(gap_seconds),
@@ -325,6 +348,7 @@ fn format_visual_line(
         cur_ms as f64 / 1000.0,
         total_ms as f64 / 1000.0
     );
+    raw.push_str(&search_suffix(search_info));
     raw.chars().take(host_cols).collect()
 }
 
@@ -368,15 +392,30 @@ mod tests {
 
     #[test]
     fn bottom_line_truncates_from_right() {
-        let line = format_bottom_line(Path::new("abc.cast"), 1.0, 1123, 29223, 10);
+        let line = format_bottom_line(Path::new("abc.cast"), 1.0, 1123, 29223, 10, None);
         assert_eq!(line.chars().count(), 10);
         assert_eq!(line, "abc.cast  ");
     }
 
     #[test]
     fn bottom_line_format() {
-        let line = format_bottom_line(Path::new("x.cast"), 1.0, 11123, 29223, 80);
+        let line = format_bottom_line(Path::new("x.cast"), 1.0, 11123, 29223, 80, None);
         assert_eq!(line, "x.cast    1s    11.123s/29.223s");
+    }
+
+    #[test]
+    fn bottom_line_shows_search_hits() {
+        let line = format_bottom_line(
+            Path::new("x.cast"),
+            1.0,
+            1000,
+            5000,
+            80,
+            Some((Some(1), 3)),
+        );
+        assert_eq!(line, "x.cast    1s    1.000s/5.000s    [2/3]");
+        let line = format_bottom_line(Path::new("x.cast"), 1.0, 2000, 5000, 80, Some((None, 3)));
+        assert_eq!(line, "x.cast    1s    2.000s/5.000s    [-/3]");
     }
 
     #[test]
@@ -389,6 +428,7 @@ mod tests {
             2500,
             5000,
             80,
+            None,
         );
         assert_eq!(
             line,
@@ -406,6 +446,7 @@ mod tests {
             1000,
             5000,
             20,
+            None,
         );
         assert_eq!(line.chars().count(), 20);
     }

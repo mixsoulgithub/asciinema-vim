@@ -13,6 +13,9 @@
 | `u` | Undo the last cut |
 | `Ctrl+R` | Redo |
 | `:` | Enter command mode |
+| `/` | Enter search prompt |
+| `n` | Repeat search forward |
+| `N` | Repeat search backward |
 | `q` | Quit |
 
 ## Visual mode
@@ -23,11 +26,23 @@
 | `l` | Move the selection endpoint forward by the gap |
 | `j` | Halve the gap |
 | `k` | Double the gap |
+| `/` | Search within the selected time section |
+| `n` | Move the cursor to the next hit in the searched section |
+| `N` | Move the cursor to the previous hit in the searched section |
 | `d` | Cut the selected range and return to normal mode |
 | `Esc` | Return to normal mode at the cursor time |
 | `v` | Return to normal mode at the cursor time |
 
 Other keys, including `Space` and `:`, are ignored in visual mode. `d` with an empty selection changes nothing.
+
+## Search prompt
+
+| Key | Action |
+| --- | --- |
+| printable characters | Append to the search pattern, including Unicode |
+| `Backspace` | Delete the last character |
+| `Esc` | Cancel and return to normal mode |
+| `Enter` | Search forward; empty input cancels |
 
 ## Command mode
 
