@@ -2,6 +2,13 @@
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow semantic versioning.
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- search logical lines across soft wraps
+- add screen text search with hit navigation and visual scoping
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
@@ -16,4 +23,5 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 - save atomically back to asciicast v3 with :w, :q and :wq
 - include an 80x20 example cast and automated tests
 
+[0.2.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.1.0
