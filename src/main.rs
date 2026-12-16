@@ -71,6 +71,19 @@ fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 {
+        match args[1].as_str() {
+            "--version" | "-V" => {
+                println!("asciinema-vim {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!("usage: asciinema-vim <file.cast>");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if args.len() != 2 {
         return Err(format!("usage: {} <file.cast>", args[0]));
     }

@@ -2,8 +2,21 @@
 name = "asciinema-vim"
 version = "0.1.0"
 edition = "2021"
+description = "asciicast v3 player and editor for the terminal with vim-like modes"
+license = "MIT"
+repository = "https://github.com/mixsoulgithub/asciinema-vim"
+readme = "README.md"
+keywords = ["asciinema", "asciicast", "tui", "terminal", "editor"]
+categories = ["command-line-utilities"]
+exclude = ["/local", "/.nvim"]
 
 [dependencies]
 avt = "0.18.0"
 crossterm = "0.29"
 serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

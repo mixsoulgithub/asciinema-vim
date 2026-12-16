@@ -1,0 +1,17 @@
+# Changelog
+
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow semantic versioning.
+
+## [0.1.0] - 2026-12-17
+
+### Added
+
+- parse and preserve asciicast v3 headers, events, comments and unknown codes
+- play cast recordings through avt with lazy keyframe snapshots and fast seeking
+- render terminal frames with colors, attributes, wide characters and cursor state
+- support normal, visual and command modes with vim-like keybindings
+- seek with h/l, edit the gap and playback speed with j/k, and show visual selections
+- cut selected time ranges with synthetic resize and frame restore events
+- undo and redo cuts with u and Ctrl+R
+- save atomically back to asciicast v3 with :w, :q and :wq
+- include an 80x20 example cast and automated tests
