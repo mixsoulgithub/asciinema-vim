@@ -2,10 +2,11 @@ use crate::cast::{Cast, Event};
 use crate::cut;
 use crate::replay::Replay;
 use crate::search;
+use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
 use std::time::Instant;
 
-const MIN_GAP_MS: i64 = 10;
-const MAX_GAP_MS: i64 = 3_600_000;
+const GAP_LADDER_MS: [i64; 6] = [10, 100, 1000, 60_000, 3_600_000, 86_400_000];
+const GAP_LADDER_LABELS: [&str; 6] = ["0.01s", "0.1s", "1s", "1m", "1h", "1d"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -37,11 +38,11 @@ pub struct App {
     pub search_input: String,
     pub last_pattern: Option<String>,
     search_state: Option<SearchState>,
-    search_origin_visual: bool,
+    pub pending_count: u32,
     pub playing: bool,
     pub current_ms: i64,
     pub total_ms: i64,
-    pub gap_ms: i64,
+    pub gap_index: usize,
     // 播放锚点:开始播放时的位置与对应的单调时钟
     pub play_anchor_ms: i64,
     pub anchor_instant: Option<Instant>,
@@ -64,11 +65,11 @@ impl App {
             search_input: String::new(),
             last_pattern: None,
             search_state: None,
-            search_origin_visual: false,
+            pending_count: 0,
             playing: false,
             current_ms: 0,
             total_ms: cast.total_ms(),
-            gap_ms: 1000,
+            gap_index: 2,
             play_anchor_ms: 0,
             anchor_instant: None,
             visual_anchor_ms: 0,
@@ -162,32 +163,26 @@ impl App {
         Ok(())
     }
 
-    // 播放倍率与跳转步长同步:gap 1000ms 对应 1x
-    pub fn speed(&self) -> f64 {
-        self.gap_ms as f64 / 1000.0
+    pub fn gap_ms(&self) -> i64 {
+        GAP_LADDER_MS[self.gap_index]
+    }
+
+    pub fn gap_label(&self) -> &'static str {
+        GAP_LADDER_LABELS[self.gap_index]
     }
 
     fn progress_ms(&self, now: Instant) -> i64 {
         let anchor = self.anchor_instant.unwrap_or(now);
-        let elapsed_ms = now.duration_since(anchor).as_millis() as f64;
-        self.play_anchor_ms + (elapsed_ms * self.speed()).floor() as i64
+        let elapsed_ms = now.duration_since(anchor).as_millis() as i64;
+        self.play_anchor_ms.saturating_add(elapsed_ms)
     }
 
-    fn adjust_gap(&mut self, key: char, now: Instant) {
-        if self.playing {
-            // 变速前先把当前位置重新锚定,避免按旧倍率累计的时间产生跳变
-            self.current_ms = self.progress_ms(now).min(self.total_ms);
-            self.play_anchor_ms = self.current_ms;
-            self.anchor_instant = Some(now);
-        }
-        match key {
-            'j' => {
-                self.gap_ms = (self.gap_ms / 2).max(MIN_GAP_MS);
-            }
-            'k' => {
-                self.gap_ms = self.gap_ms.saturating_mul(2).min(MAX_GAP_MS);
-            }
-            _ => {}
+    fn adjust_gap(&mut self, up: bool, count: u32) {
+        let steps = (count as usize).min(GAP_LADDER_MS.len() - 1);
+        if up {
+            self.gap_index = (self.gap_index + steps).min(GAP_LADDER_MS.len() - 1);
+        } else {
+            self.gap_index = self.gap_index.saturating_sub(steps);
         }
     }
 
@@ -234,8 +229,7 @@ impl App {
         if next.t_ms <= current {
             Some(std::time::Duration::from_millis(0))
         } else {
-            let remaining = (next.t_ms - current) as f64 / self.speed();
-            Some(std::time::Duration::from_millis(remaining.ceil() as u64))
+            Some(std::time::Duration::from_millis((next.t_ms - current) as u64))
         }
     }
 
@@ -253,68 +247,210 @@ impl App {
         }
 
         match self.mode {
-            Mode::Command => self.handle_command_key(cast, code),
-            Mode::Visual => self.handle_visual_key(cast, code, now),
+            Mode::Command => self.handle_command_key(cast, code, now),
             Mode::Search => self.handle_search_key(cast, code),
-            Mode::Normal => self.handle_normal_key(cast, code, now),
+            Mode::Normal | Mode::Visual => self.handle_motion_key(cast, code, now),
         }
     }
 
-    fn jump_to_hit(&mut self, cast: &Cast, t: i64, keep_visual: bool) -> Result<(), String> {
+    fn handle_motion_key(
+        &mut self,
+        cast: &mut Cast,
+        code: KeyCodeLike,
+        now: Instant,
+    ) -> Result<Action, String> {
+        if let KeyCodeLike::Char(c) = code {
+            if c.is_ascii_digit() {
+                let digit = (c as u8 - b'0') as u32;
+                if self.pending_count == 0 && digit == 0 {
+                    return Ok(Action::Continue);
+                }
+                self.pending_count = self
+                    .pending_count
+                    .saturating_mul(10)
+                    .saturating_add(digit);
+                return Ok(Action::Continue);
+            }
+        }
+
+        if code == KeyCodeLike::Esc && self.pending_count > 0 {
+            self.pending_count = 0;
+            return Ok(Action::Continue);
+        }
+
+        let count = if self.pending_count > 0 {
+            self.pending_count
+        } else {
+            1
+        };
+        self.pending_count = 0;
+
+        let context = if self.mode == Mode::Visual {
+            KeyContext::Visual
+        } else {
+            KeyContext::Normal
+        };
+        let Some(key) = key_to_verb_key(code) else {
+            return Ok(Action::Continue);
+        };
+        let Some(id) = verbs::lookup_key(context, key) else {
+            return Ok(Action::Continue);
+        };
+        self.execute_verb(cast, id, count, now)
+    }
+
+    fn execute_verb(
+        &mut self,
+        cast: &mut Cast,
+        id: VerbId,
+        count: u32,
+        now: Instant,
+    ) -> Result<Action, String> {
+        if count == 0 {
+            return Ok(Action::Continue);
+        }
+        match id {
+            VerbId::SeekForward => {
+                let delta = self.gap_ms().saturating_mul(count as i64);
+                if self.mode == Mode::Visual {
+                    let target = self
+                        .cursor_ms
+                        .saturating_add(delta)
+                        .clamp(0, self.total_ms);
+                    self.cursor_ms = target;
+                    self.seek_to(cast, target, now)?;
+                } else {
+                    let target = self
+                        .current_ms
+                        .saturating_add(delta)
+                        .clamp(0, self.total_ms);
+                    self.seek_to(cast, target, now)?;
+                }
+            }
+            VerbId::SeekBack => {
+                let delta = self.gap_ms().saturating_mul(count as i64);
+                if self.mode == Mode::Visual {
+                    let target = self
+                        .cursor_ms
+                        .saturating_sub(delta)
+                        .clamp(0, self.total_ms);
+                    self.cursor_ms = target;
+                    self.seek_to(cast, target, now)?;
+                } else {
+                    let target = self
+                        .current_ms
+                        .saturating_sub(delta)
+                        .clamp(0, self.total_ms);
+                    self.seek_to(cast, target, now)?;
+                }
+            }
+            VerbId::GapUp => self.adjust_gap(true, count),
+            VerbId::GapDown => self.adjust_gap(false, count),
+            VerbId::PlayToggle => {
+                self.toggle_play(cast, now)?;
+            }
+            VerbId::VisualToggle => {
+                if self.mode == Mode::Visual {
+                    self.current_ms = self.cursor_ms;
+                    self.mode = Mode::Normal;
+                } else {
+                    self.pause();
+                    self.visual_anchor_ms = self.current_ms;
+                    self.cursor_ms = self.current_ms;
+                    self.mode = Mode::Visual;
+                }
+            }
+            VerbId::CutSelection => {
+                self.cut(cast)?;
+            }
+            VerbId::Undo => {
+                for _ in 0..count {
+                    if self.undo_stack.is_empty() {
+                        break;
+                    }
+                    self.undo(cast, now)?;
+                }
+            }
+            VerbId::Redo => {
+                for _ in 0..count {
+                    if self.redo_stack.is_empty() {
+                        break;
+                    }
+                    self.redo(cast, now)?;
+                }
+            }
+            VerbId::SearchPrompt => {
+                self.pause();
+                self.search_input.clear();
+                self.mode = Mode::Search;
+            }
+            VerbId::SearchNext => {
+                self.navigate_search(cast, true, count)?;
+            }
+            VerbId::SearchPrev => {
+                self.navigate_search(cast, false, count)?;
+            }
+            VerbId::CommandPrompt => {
+                self.command.clear();
+                self.mode = Mode::Command;
+            }
+            VerbId::Write => {
+                if let Err(e) = cast.save() {
+                    self.message = Some(e);
+                }
+            }
+            VerbId::Quit => {
+                self.exit = true;
+                return Ok(Action::Quit);
+            }
+            VerbId::WriteQuit => match cast.save() {
+                Ok(()) => {
+                    self.exit = true;
+                    return Ok(Action::Quit);
+                }
+                Err(e) => self.message = Some(e),
+            },
+        }
+        Ok(Action::Continue)
+    }
+
+    fn jump_to_hit(&mut self, cast: &Cast, t: i64) -> Result<(), String> {
         self.pause();
         self.current_ms = t;
         self.replay.seek(&cast.events, &cast.header, t)?;
-        if keep_visual {
-            self.cursor_ms = t;
-            self.mode = Mode::Visual;
-        } else {
-            self.mode = Mode::Normal;
-        }
+        self.mode = Mode::Normal;
         Ok(())
     }
 
-    fn execute_search(
-        &mut self,
-        cast: &Cast,
-        pattern: &str,
-        from_visual: bool,
-    ) -> Result<(), String> {
+    fn execute_search(&mut self, cast: &Cast, pattern: &str) -> Result<(), String> {
         self.last_pattern = Some(pattern.to_string());
-        let all = search::find_all_hits(&cast.events, &cast.header, pattern)?;
-        let hits: Vec<i64> = if from_visual {
-            let start = self.visual_anchor_ms.min(self.cursor_ms);
-            let end = self.visual_anchor_ms.max(self.cursor_ms);
-            all.into_iter().filter(|&t| t >= start && t <= end).collect()
-        } else {
-            all
-        };
-
+        let hits = search::find_all_hits(&cast.events, &cast.header, pattern)?;
         if hits.is_empty() {
             self.search_state = None;
             self.message = Some("pattern not found".to_string());
             return Ok(());
         }
-
-        let target = if from_visual {
-            // visual 模式下在选中的时间区间内从第一个命中开始
-            Some(hits[0])
-        } else {
-            hits.iter().copied().find(|&t| t > self.current_ms)
-        };
+        let target = hits.iter().copied().find(|&t| t > self.current_ms);
         self.search_state = Some(SearchState { hits });
         match target {
-            Some(t) => self.jump_to_hit(cast, t, from_visual)?,
+            Some(t) => self.jump_to_hit(cast, t)?,
             None => self.message = Some("pattern not found".to_string()),
         }
         Ok(())
     }
 
-    fn navigate_search(&mut self, cast: &Cast, forward: bool) -> Result<(), String> {
+    fn navigate_search(
+        &mut self,
+        cast: &Cast,
+        forward: bool,
+        count: u32,
+    ) -> Result<(), String> {
         if self.last_pattern.is_none() {
             self.message = Some("no previous search pattern".to_string());
             return Ok(());
         }
-        if self.search_state.is_none() {
+        let rebuilt = self.search_state.is_none();
+        if rebuilt {
             // 编辑或新一轮搜索后缓存失效,按当前事件重建全部命中
             let pattern = self.last_pattern.clone().unwrap_or_default();
             let hits = search::find_all_hits(&cast.events, &cast.header, &pattern)?;
@@ -327,19 +463,25 @@ impl App {
 
         let target = {
             let hits = &self.search_state.as_ref().unwrap().hits;
+            let steps = usize::try_from(count).unwrap_or(usize::MAX);
             if forward {
-                hits.iter().copied().find(|&t| t > self.current_ms)
+                let start = hits.partition_point(|&t| t <= self.current_ms);
+                start
+                    .checked_add(steps.saturating_sub(1))
+                    .and_then(|idx| hits.get(idx).copied())
             } else {
-                hits.iter().copied().rev().find(|&t| t < self.current_ms)
+                let end = hits.partition_point(|&t| t < self.current_ms);
+                end.checked_sub(steps)
+                    .and_then(|idx| hits.get(idx).copied())
             }
         };
 
         match target {
-            Some(t) => {
-                let keep_visual = self.mode == Mode::Visual;
-                self.jump_to_hit(cast, t, keep_visual)?;
-            }
+            Some(t) => self.jump_to_hit(cast, t)?,
             None => {
+                if rebuilt {
+                    self.search_state = None;
+                }
                 self.message = Some("pattern not found".to_string());
             }
         }
@@ -365,26 +507,15 @@ impl App {
         match code {
             KeyCodeLike::Enter => {
                 let pattern = std::mem::take(&mut self.search_input);
-                let from_visual = self.search_origin_visual;
-                self.search_origin_visual = false;
-                self.mode = if from_visual {
-                    Mode::Visual
-                } else {
-                    Mode::Normal
-                };
+                self.mode = Mode::Normal;
                 if pattern.is_empty() {
                     return Ok(Action::Continue);
                 }
-                self.execute_search(cast, &pattern, from_visual)?;
+                self.execute_search(cast, &pattern)?;
             }
             KeyCodeLike::Esc => {
                 self.search_input.clear();
-                self.mode = if self.search_origin_visual {
-                    Mode::Visual
-                } else {
-                    Mode::Normal
-                };
-                self.search_origin_visual = false;
+                self.mode = Mode::Normal;
             }
             KeyCodeLike::Backspace => {
                 self.search_input.pop();
@@ -399,31 +530,32 @@ impl App {
         Ok(Action::Continue)
     }
 
-    fn handle_command_key(&mut self, cast: &Cast, code: KeyCodeLike) -> Result<Action, String> {
+    fn handle_command_key(
+        &mut self,
+        cast: &mut Cast,
+        code: KeyCodeLike,
+        now: Instant,
+    ) -> Result<Action, String> {
         match code {
             KeyCodeLike::Enter => {
-                let cmd = self.command.trim().to_string();
+                let line = self.command.trim().to_string();
                 self.command.clear();
                 self.mode = Mode::Normal;
-                match cmd.as_str() {
-                    "q" => {
-                        self.exit = true;
-                        return Ok(Action::Quit);
+                let mut parts = line.split_whitespace();
+                let name = parts.next().unwrap_or("");
+                let Some(spec) = verbs::lookup_colon(name) else {
+                    self.message = Some("unknown command".to_string());
+                    return Ok(Action::Continue);
+                };
+                let args: Vec<&str> = parts.collect();
+                let count = match parse_command_count(spec.count_mode, &args) {
+                    Ok(count) => count,
+                    Err(()) => {
+                        self.message = Some("invalid arguments".to_string());
+                        return Ok(Action::Continue);
                     }
-                    "w" => {
-                        if let Err(e) = cast.save() {
-                            self.message = Some(e);
-                        }
-                    }
-                    "wq" => match cast.save() {
-                        Ok(()) => {
-                            self.exit = true;
-                            return Ok(Action::Quit);
-                        }
-                        Err(e) => self.message = Some(e),
-                    },
-                    _ => self.message = Some("unknown command".to_string()),
-                }
+                };
+                return self.execute_verb(cast, spec.id, count, now);
             }
             KeyCodeLike::Esc => {
                 self.command.clear();
@@ -443,116 +575,6 @@ impl App {
         Ok(Action::Continue)
     }
 
-    fn handle_visual_key(
-        &mut self,
-        cast: &mut Cast,
-        code: KeyCodeLike,
-        now: Instant,
-    ) -> Result<Action, String> {
-        match code {
-            KeyCodeLike::Char('h') => {
-                let target = (self.cursor_ms - self.gap_ms).clamp(0, self.total_ms);
-                self.cursor_ms = target;
-                self.seek_to(cast, target, now)?;
-            }
-            KeyCodeLike::Char('l') => {
-                let target = (self.cursor_ms + self.gap_ms).clamp(0, self.total_ms);
-                self.cursor_ms = target;
-                self.seek_to(cast, target, now)?;
-            }
-            KeyCodeLike::Char('j') | KeyCodeLike::Char('k') => {
-                if let KeyCodeLike::Char(c) = code {
-                    self.adjust_gap(c, now);
-                }
-            }
-            KeyCodeLike::Char('d') => {
-                self.cut(cast)?;
-            }
-            KeyCodeLike::Char('/') => {
-                self.search_input.clear();
-                self.search_origin_visual = true;
-                self.mode = Mode::Search;
-            }
-            KeyCodeLike::Char('n') => {
-                self.navigate_search(cast, true)?;
-            }
-            KeyCodeLike::Char('N') => {
-                self.navigate_search(cast, false)?;
-            }
-            KeyCodeLike::Esc | KeyCodeLike::Char('v') => {
-                self.current_ms = self.cursor_ms;
-                self.mode = Mode::Normal;
-            }
-            // 其余按键(空格、: 等)在 visual 下忽略
-            _ => {}
-        }
-        Ok(Action::Continue)
-    }
-
-    fn handle_normal_key(
-        &mut self,
-        cast: &mut Cast,
-        code: KeyCodeLike,
-        now: Instant,
-    ) -> Result<Action, String> {
-        match code {
-            KeyCodeLike::Char(':') => {
-                self.command.clear();
-                self.mode = Mode::Command;
-            }
-            KeyCodeLike::Char('q') => {
-                self.exit = true;
-                return Ok(Action::Quit);
-            }
-            KeyCodeLike::Char(' ') => {
-                self.toggle_play(cast, now)?;
-            }
-            KeyCodeLike::Char('h') => {
-                let target = (self.current_ms - self.gap_ms).clamp(0, self.total_ms);
-                self.seek_to(cast, target, now)?;
-            }
-            KeyCodeLike::Char('l') => {
-                let target = (self.current_ms + self.gap_ms).clamp(0, self.total_ms);
-                self.seek_to(cast, target, now)?;
-            }
-            KeyCodeLike::Char('j') | KeyCodeLike::Char('k') => {
-                if let KeyCodeLike::Char(c) = code {
-                    self.adjust_gap(c, now);
-                }
-            }
-            KeyCodeLike::Char('v') => {
-                // 进入 visual 前先暂停
-                if self.playing {
-                    self.playing = false;
-                    self.anchor_instant = None;
-                }
-                self.visual_anchor_ms = self.current_ms;
-                self.cursor_ms = self.current_ms;
-                self.mode = Mode::Visual;
-            }
-            KeyCodeLike::Char('u') => {
-                self.undo(cast, now)?;
-            }
-            KeyCodeLike::CtrlR => {
-                self.redo(cast, now)?;
-            }
-            KeyCodeLike::Char('/') => {
-                self.pause();
-                self.search_input.clear();
-                self.search_origin_visual = false;
-                self.mode = Mode::Search;
-            }
-            KeyCodeLike::Char('n') => {
-                self.navigate_search(cast, true)?;
-            }
-            KeyCodeLike::Char('N') => {
-                self.navigate_search(cast, false)?;
-            }
-            _ => {}
-        }
-        Ok(Action::Continue)
-    }
-
     pub fn visual_range(&self) -> Option<(i64, i64, i64)> {
         if self.mode == Mode::Visual {
             let start = self.visual_anchor_ms.min(self.cursor_ms);
@@ -561,6 +583,42 @@ impl App {
         } else {
             None
         }
+    }
+}
+
+fn key_to_verb_key(code: KeyCodeLike) -> Option<VerbKey> {
+    match code {
+        KeyCodeLike::Char(' ') => Some(VerbKey::Space),
+        KeyCodeLike::Char(c) => Some(VerbKey::Char(c)),
+        KeyCodeLike::CtrlR => Some(VerbKey::CtrlR),
+        KeyCodeLike::Esc => Some(VerbKey::Esc),
+        _ => None,
+    }
+}
+
+fn parse_decimal_saturating(text: &str) -> Result<u32, ()> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let mut value = 0u32;
+    for b in text.bytes() {
+        let digit = (b - b'0') as u32;
+        value = match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+            Some(next) => next,
+            None => u32::MAX,
+        };
+    }
+    Ok(value)
+}
+
+fn parse_command_count(mode: CountMode, args: &[&str]) -> Result<u32, ()> {
+    if mode == CountMode::Ignore {
+        return if args.is_empty() { Ok(1) } else { Err(()) };
+    }
+    match args {
+        [] => Ok(1),
+        [arg] => parse_decimal_saturating(arg),
+        _ => Err(()),
     }
 }
 
@@ -649,25 +707,63 @@ mod tests {
     }
 
     #[test]
-    fn j_k_adjust_gap_with_limits() {
+    fn gap_ladder_is_exact_and_reversible() {
         let mut cast = sample_cast();
         let mut app = App::new(&cast);
-        assert_eq!(app.gap_ms, 1000);
+        assert_eq!(app.gap_index, 2);
+        assert_eq!(app.gap_ms(), 1000);
+        assert_eq!(app.gap_label(), "1s");
 
-        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
-        assert_eq!(app.gap_ms, 500);
-        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
-        assert_eq!(app.gap_ms, 250);
-
-        for _ in 0..20 {
-            press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        let expected = [
+            (0, 10, "0.01s"),
+            (1, 100, "0.1s"),
+            (2, 1000, "1s"),
+            (3, 60_000, "1m"),
+            (4, 3_600_000, "1h"),
+            (5, 86_400_000, "1d"),
+        ];
+        for (index, ms, label) in expected {
+            app.gap_index = index;
+            assert_eq!(app.gap_ms(), ms);
+            assert_eq!(app.gap_label(), label);
         }
-        assert_eq!(app.gap_ms, 10);
 
-        for _ in 0..40 {
+        let mut app = App::new(&cast);
+        for expected_label in ["1m", "1h", "1d", "1d"] {
             press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+            assert_eq!(app.gap_label(), expected_label);
         }
-        assert_eq!(app.gap_ms, 3_600_000);
+        assert_eq!(app.gap_index, 5);
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(app.gap_index, 4);
+        press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+        assert_eq!(app.gap_index, 5);
+
+        let mut app = App::new(&cast);
+        for expected_label in ["0.1s", "0.01s", "0.01s"] {
+            press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+            assert_eq!(app.gap_label(), expected_label);
+        }
+        assert_eq!(app.gap_index, 0);
+        press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+        assert_eq!(app.gap_index, 1);
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(app.gap_index, 0);
+
+        // 内部级别 k 后 j、j 后 k 严格互逆
+        for index in 1..=4 {
+            let mut a = App::new(&cast);
+            a.gap_index = index;
+            press(&mut a, &mut cast, KeyCodeLike::Char('k'));
+            press(&mut a, &mut cast, KeyCodeLike::Char('j'));
+            assert_eq!(a.gap_index, index);
+
+            let mut b = App::new(&cast);
+            b.gap_index = index;
+            press(&mut b, &mut cast, KeyCodeLike::Char('j'));
+            press(&mut b, &mut cast, KeyCodeLike::Char('k'));
+            assert_eq!(b.gap_index, index);
+        }
     }
 
     #[test]
@@ -727,38 +823,60 @@ mod tests {
     }
 
     #[test]
-    fn playback_speed_follows_gap() {
+    fn playback_is_fixed_1x_and_gap_change_does_not_reanchor() {
         use std::time::Duration;
         let mut cast = sample_cast();
-        let mut app = App::new(&cast);
         let t0 = Instant::now();
+
+        // gap=0.01s 时仍按 1x 推进
+        let mut app = App::new(&cast);
+        for _ in 0..2 {
+            press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        }
+        assert_eq!(app.gap_ms(), 10);
         app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
             .unwrap();
         assert!(app.playing);
-        assert_eq!(app.speed(), 1.0);
-
-        app.tick(&cast, t0 + Duration::from_millis(500))
-            .unwrap();
-        assert_eq!(app.current_ms, 500);
-
-        // k 使 gap 翻倍,播放倍率同步变为 2x,并从当前时间连续推进
-        app.handle_key(&mut cast, KeyCodeLike::Char('k'), t0 + Duration::from_millis(500))
-            .unwrap();
-        assert_eq!(app.gap_ms, 2000);
-        assert_eq!(app.speed(), 2.0);
-        assert_eq!(app.current_ms, 500);
+        assert_eq!(
+            app.next_event_delay(&cast, t0),
+            Some(Duration::from_millis(1000))
+        );
         app.tick(&cast, t0 + Duration::from_millis(1000))
             .unwrap();
-        assert_eq!(app.current_ms, 1500);
+        assert_eq!(app.current_ms, 1000);
 
-        // j 使 gap 减半,播放倍率回到 1x
-        app.handle_key(&mut cast, KeyCodeLike::Char('j'), t0 + Duration::from_millis(1000))
-            .unwrap();
-        assert_eq!(app.gap_ms, 1000);
-        assert_eq!(app.speed(), 1.0);
-        app.tick(&cast, t0 + Duration::from_millis(1500))
+        // 播放中改 gap 不改变位置、锚点或速度
+        let anchor_ms = app.play_anchor_ms;
+        let anchor_instant = app.anchor_instant;
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char('k'),
+            t0 + Duration::from_millis(1000),
+        )
+        .unwrap();
+        assert_eq!(app.gap_ms(), 100);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.play_anchor_ms, anchor_ms);
+        assert_eq!(app.anchor_instant, anchor_instant);
+        assert_eq!(
+            app.next_event_delay(&cast, t0 + Duration::from_millis(1000)),
+            Some(Duration::from_millis(4000))
+        );
+        app.tick(&cast, t0 + Duration::from_millis(2000))
             .unwrap();
         assert_eq!(app.current_ms, 2000);
+
+        // gap=1d 时同样按 1x 推进
+        let mut app2 = App::new(&cast);
+        for _ in 0..3 {
+            press(&mut app2, &mut cast, KeyCodeLike::Char('k'));
+        }
+        assert_eq!(app2.gap_ms(), 86_400_000);
+        app2.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        app2.tick(&cast, t0 + Duration::from_millis(1000))
+            .unwrap();
+        assert_eq!(app2.current_ms, 1000);
     }
 
     fn timeline_cast() -> Cast {
@@ -1107,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_n_N_search_sequence_and_boundaries() {
+    fn slash_n_upper_n_search_sequence_and_boundaries() {
         let mut cast = search_cast();
         let mut app = App::new(&cast);
         assert_eq!(app.total_ms, 3000);
@@ -1229,64 +1347,455 @@ mod tests {
     }
 
     #[test]
-    fn visual_search_scopes_to_selected_time_section() {
-        let mut cast = three_hit_cast();
-        let mut app = App::new(&cast);
-
-        // 选择时间区间 [1000, 3000]
-        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        assert_eq!(app.visual_range(), Some((1000, 3000, 3000)));
-
-        type_pattern(&mut app, &mut cast, "needle");
-        assert_eq!(app.mode, Mode::Visual);
-        assert_eq!(app.current_ms, 1000);
-        assert_eq!(app.cursor_ms, 1000);
-        assert_eq!(app.visual_anchor_ms, 1000);
-        assert_eq!(app.visual_range(), Some((1000, 1000, 1000)));
-        assert_eq!(app.search_indicator(), Some((Some(0), 2)));
-
-        press(&mut app, &mut cast, KeyCodeLike::Char('n'));
-        assert_eq!(app.mode, Mode::Visual);
-        assert_eq!(app.current_ms, 3000);
-        assert_eq!(app.visual_range(), Some((1000, 3000, 3000)));
-        assert_eq!(app.search_indicator(), Some((Some(1), 2)));
-
-        // 区段外的 5000 不在本次命中列表里
-        press(&mut app, &mut cast, KeyCodeLike::Char('n'));
-        assert_eq!(app.message.as_deref(), Some("pattern not found"));
-        assert_eq!(app.current_ms, 3000);
-
-        press(&mut app, &mut cast, KeyCodeLike::Char('N'));
-        assert_eq!(app.mode, Mode::Visual);
-        assert_eq!(app.current_ms, 1000);
-        assert_eq!(app.visual_range(), Some((1000, 1000, 1000)));
-        assert_eq!(app.search_indicator(), Some((Some(0), 2)));
-
-        // Esc 退出 visual 后保留当前时间
-        press(&mut app, &mut cast, KeyCodeLike::Esc);
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.current_ms, 1000);
-        // 之前保存的命中仍可导航
-        assert_eq!(app.search_indicator(), Some((Some(0), 2)));
-    }
-
-    #[test]
-    fn visual_search_prompt_cancel_returns_to_visual() {
+    fn visual_ignores_unlisted_keys_and_clears_count() {
         let mut cast = three_hit_cast();
         let mut app = App::new(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         let before = app.visual_range();
-        press(&mut app, &mut cast, KeyCodeLike::Char('/'));
-        assert_eq!(app.mode, Mode::Search);
+        let before_ms = app.current_ms;
+
+        for key in [
+            KeyCodeLike::Char('/'),
+            KeyCodeLike::Char('n'),
+            KeyCodeLike::Char('N'),
+            KeyCodeLike::Char('u'),
+            KeyCodeLike::CtrlR,
+            KeyCodeLike::Char(':'),
+            KeyCodeLike::Char(' '),
+        ] {
+            press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+            assert_eq!(app.pending_count, 5);
+            press(&mut app, &mut cast, key);
+            assert_eq!(app.mode, Mode::Visual);
+            assert_eq!(app.pending_count, 0);
+            assert_eq!(app.current_ms, before_ms);
+            assert_eq!(app.visual_range(), before);
+        }
+    }
+
+    fn run_command(app: &mut App, cast: &mut Cast, line: &str) -> Action {
+        press(app, cast, KeyCodeLike::Char(':'));
+        for c in line.chars() {
+            press(app, cast, KeyCodeLike::Char(c));
+        }
+        press(app, cast, KeyCodeLike::Enter)
+    }
+
+    fn long_cast(total_ms: i64) -> Cast {
+        let text = format!(
+            "{{\"version\":3,\"term\":{{\"cols\":80,\"rows\":20}}}}\n[{:.3}, \"o\", \"x\"]\n",
+            total_ms as f64 / 1000.0
+        );
+        Cast::parse(Path::new("x.cast"), &text).unwrap()
+    }
+
+    fn hits_cast(count: usize) -> Cast {
+        let mut text = format!(
+            "{{\"version\":3,\"term\":{{\"cols\":20,\"rows\":{}}}}}\n",
+            count + 2
+        );
+        for i in 0..count {
+            text.push_str(&format!("[1.0, \"o\", \"needle {}\\r\\n\"]\n", i));
+        }
+        Cast::parse(Path::new("x.cast"), &text).unwrap()
+    }
+
+    #[test]
+    fn count_parsing_display_and_clearing() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+
+        // 没有 pending count 时 0 忽略
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        assert_eq!(app.pending_count, 0);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        assert_eq!(app.pending_count, 5);
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        assert_eq!(app.pending_count, 50);
+
+        // Esc 只清 count
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // 执行 verb 后 count 清零
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        assert_eq!(app.pending_count, 2);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.current_ms, 2000);
+
+        // 未绑定按键丢弃 count
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
         press(&mut app, &mut cast, KeyCodeLike::Char('x'));
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.current_ms, 2000);
+
+        // 进入 : 和 / 清除 count
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.mode, Mode::Command);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('/'));
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.mode, Mode::Search);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        // Command / Search 中数字是普通文本
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.command, "5l");
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('/'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        assert_eq!(app.search_input, "50");
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        // 极大数字饱和到 u32::MAX,不溢出
+        for _ in 0..20 {
+            press(&mut app, &mut cast, KeyCodeLike::Char('9'));
+        }
+        assert_eq!(app.pending_count, u32::MAX);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.pending_count, 0);
+
+        // Visual 下 Esc 仅清除 count
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('3'));
         press(&mut app, &mut cast, KeyCodeLike::Esc);
         assert_eq!(app.mode, Mode::Visual);
-        assert!(app.search_input.is_empty());
-        assert_eq!(app.visual_range(), before);
+        assert_eq!(app.pending_count, 0);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn count_seek_and_gap_semantics() {
+        let mut cast = long_cast(10_000_000);
+        let mut app = App::new(&cast);
+        assert_eq!(app.gap_ms(), 1000);
+
+        // 5l = 5s, 3h = 3s
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 5000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('3'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 2000);
+
+        // gap=1m 时 5l = 5m
+        app.gap_index = 3;
+        let mut app = App::new(&cast);
+        app.gap_index = 3;
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 300_000);
+
+        // gap count 越界 clamp
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('3'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(app.gap_index, 0);
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+        assert_eq!(app.gap_index, 4);
+
+        // 非越界 Nj + Nk 回到原 index
+        let mut app = App::new(&cast);
+        app.gap_index = 4;
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(app.gap_index, 2);
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+        assert_eq!(app.gap_index, 4);
+
+        // 大 count 乘法饱和并 clamp
+        let mut app = App::new(&cast);
+        app.gap_index = 5;
+        app.current_ms = 0;
+        press(&mut app, &mut cast, KeyCodeLike::Char('9'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('9'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 10_000_000);
+    }
+
+    #[test]
+    fn visual_count_moves_selection_and_cut_ignores_count() {
+        let mut cast = long_cast(10_000_000);
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('3'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.visual_range(), Some((0, 3000, 3000)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.visual_range(), Some((0, 1000, 1000)));
+
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.visual_range(), Some((0, 1000, 1000)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.total_ms, 1000);
+    }
+
+    #[test]
+    fn count_search_navigation() {
+        let mut cast = hits_cast(8);
+        let mut app = App::new(&cast);
+        type_pattern(&mut app, &mut cast, "needle");
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.search_indicator(), Some((Some(0), 8)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('n'));
+        assert_eq!(app.current_ms, 6000);
+        assert_eq!(app.search_indicator(), Some((Some(5), 8)));
+
+        let before_dump = app.replay.vt.dump();
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('n'));
+        assert_eq!(app.message.as_deref(), Some("pattern not found"));
+        assert_eq!(app.current_ms, 6000);
+        assert_eq!(app.replay.vt.dump(), before_dump);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('N'));
+        assert_eq!(app.current_ms, 4000);
+        assert_eq!(app.search_indicator(), Some((Some(3), 8)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('N'));
+        assert_eq!(app.message.as_deref(), Some("pattern not found"));
+        assert_eq!(app.current_ms, 4000);
+    }
+
+    #[test]
+    fn count_undo_redo_repeats_and_stops_when_empty() {
+        let mut cast = timeline_cast();
+        let initial_events = cast.events.clone();
+        let mut app = App::new(&cast);
+
+        // 两次剪切
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        let first_cut_events = cast.events.clone();
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        let second_cut_events = cast.events.clone();
+        assert_eq!(app.undo_stack.len(), 2);
+
+        // 2u 撤销两步
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, initial_events);
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(app.redo_stack.len(), 2);
+
+        // 2 Ctrl+R 重做两步
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, second_cut_events);
+        assert_ne!(second_cut_events, first_cut_events);
+        assert!(app.redo_stack.is_empty());
+
+        // 超出栈长度安全停止
+        press(&mut app, &mut cast, KeyCodeLike::Char('1'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, initial_events);
+        assert!(app.undo_stack.is_empty());
+        press(&mut app, &mut cast, KeyCodeLike::Char('9'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('9'));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, second_cut_events);
+    }
+
+    #[test]
+    fn ignore_verbs_execute_once_with_count() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert!(app.playing);
+        assert_eq!(app.pending_count, 0);
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert!(!app.playing);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        assert_eq!(app.mode, Mode::Visual);
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        assert_eq!(app.mode, Mode::Normal);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.pending_count, 0);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('/'));
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.pending_count, 0);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+    }
+
+    #[test]
+    fn command_names_aliases_and_invalid_arguments() {
+        let mut cast = long_cast(10_000_000);
+        let mut key_app = App::new(&cast);
+        press(&mut key_app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut key_app, &mut cast, KeyCodeLike::Char('l'));
+
+        let mut cmd_app = App::new(&cast);
+        run_command(&mut cmd_app, &mut cast, "seek-forward 5");
+        assert_eq!(cmd_app.current_ms, key_app.current_ms);
+        assert!(cmd_app.message.is_none());
+
+        run_command(&mut cmd_app, &mut cast, "gap-down 2");
+        let mut key_app2 = App::new(&cast);
+        press(&mut key_app2, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut key_app2, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(cmd_app.gap_index, key_app2.gap_index);
+
+        // 默认 count=1 与非法参数
+        let mut app = App::new(&cast);
+        run_command(&mut app, &mut cast, "seek-forward");
+        assert_eq!(app.current_ms, 1000);
+        for invalid in [
+            "seek-forward x",
+            "seek-forward -1",
+            "seek-forward 1 2",
+            "undo -1",
+            "next abc",
+            "write 1",
+            "quit extra",
+        ] {
+            let mut app = App::new(&cast);
+            run_command(&mut app, &mut cast, invalid);
+            assert_eq!(
+                app.message.as_deref(),
+                Some("invalid arguments"),
+                "command {}",
+                invalid
+            );
+            assert_eq!(app.mode, Mode::Normal);
+        }
+        for unknown in ["play-toggle", "visual-toggle", "cut-selection", "search-prompt", "bad"] {
+            let mut app = App::new(&cast);
+            run_command(&mut app, &mut cast, unknown);
+            assert_eq!(
+                app.message.as_deref(),
+                Some("unknown command"),
+                "command {}",
+                unknown
+            );
+        }
+    }
+
+    #[test]
+    fn command_search_next_matches_count_keys() {
+        let mut cast = hits_cast(8);
+        let mut key_cast = cast.clone();
+        let mut key_app = App::new(&key_cast);
+        type_pattern(&mut key_app, &mut key_cast, "needle");
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('3'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('n'));
+
+        let mut cmd_app = App::new(&cast);
+        type_pattern(&mut cmd_app, &mut cast, "needle");
+        run_command(&mut cmd_app, &mut cast, "next 3");
+        assert_eq!(cmd_app.current_ms, key_app.current_ms);
+        assert_eq!(cmd_app.current_ms, 4000);
+
+        run_command(&mut cmd_app, &mut cast, "prev 2");
+        assert_eq!(cmd_app.current_ms, 2000);
+
+        let mut app = App::new(&cast);
+        type_pattern(&mut app, &mut cast, "needle");
+        run_command(&mut app, &mut cast, "undo 0");
+        assert_eq!(app.current_ms, 1000);
+        assert!(app.message.is_none());
+    }
+
+    #[test]
+    fn command_undo_count_matches_key_count() {
+        let mut cast = timeline_cast();
+        let mut key_cast = cast.clone();
+        let mut key_app = App::new(&key_cast);
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('l'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('v'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('l'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('d'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('h'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('v'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('l'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('d'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('2'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('u'));
+
+        let mut cmd_app = App::new(&cast);
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('h'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('d'));
+        run_command(&mut cmd_app, &mut cast, "undo 2");
+        assert_eq!(cast.events, key_cast.events);
+        assert_eq!(cmd_app.total_ms, key_app.total_ms);
+    }
+
+    #[test]
+    fn long_command_names_write_and_quit() {
+        let path = temp_path("longcmd.cast");
+        let initial = timeline_cast();
+        std::fs::write(&path, initial.to_v3_string().unwrap()).unwrap();
+        let mut cast = Cast::load(&path).unwrap();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        let cut_events = cast.events.clone();
+
+        run_command(&mut app, &mut cast, "write");
+        let reloaded = Cast::load(&path).unwrap();
+        assert_eq!(reloaded.events, cut_events);
+
+        let action = run_command(&mut app, &mut cast, "write-quit");
+        assert!(matches!(action, Action::Quit));
+        let reloaded = Cast::load(&path).unwrap();
+        assert_eq!(reloaded.events, cut_events);
+
+        let mut app2 = App::new(&cast);
+        let action = run_command(&mut app2, &mut cast, "quit");
+        assert!(matches!(action, Action::Quit));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

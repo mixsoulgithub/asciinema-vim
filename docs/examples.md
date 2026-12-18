@@ -15,10 +15,12 @@ Try these actions:
 
 1. `l` to jump to `1.000s` and see the colored lines.
 2. `l` again to reach `2.000s` and see truecolor output.
-3. `k` then `l` to jump by `2s` and play at `2x` speed.
-4. `v`, `l`, `l`, `d` to cut the range from `2.000s` to `4.000s`.
-5. `u` to restore the cut range, then `Ctrl+R` to reapply it.
-6. `:w` to save the edited recording, or `:q` to exit without saving.
+3. `5l` to jump forward 5 gaps, or `k` then `l` to move one step up the gap ladder and jump by the new gap.
+4. `3j` to move the gap down three ladder steps; `2k` moves it back up two steps.
+5. `v`, `l`, `l`, `d` to cut the range from `2.000s` to `4.000s`; `2u` undoes two cuts and `2` followed by `Ctrl+R` redoes them.
+6. `/needle` then `2n` to jump two cached search hits forward.
+7. `:seek-forward 5` equals `5l`; `:gap-down 2` equals `2j`; `:next 2` equals `2n`; `:undo 2` equals `2u`.
+8. `:w` to save the edited recording, or `:q` to exit without saving.
 
 ## Create a small test cast
 

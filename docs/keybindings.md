@@ -1,39 +1,32 @@
 # Keybindings
 
-## Normal mode
+## Verb keys
 
-| Key | Action |
-| --- | --- |
-| `Space` | Play or pause |
-| `h` | Seek backward by the gap |
-| `l` | Seek forward by the gap |
-| `j` | Halve the gap and playback speed |
-| `k` | Double the gap and playback speed |
-| `v` | Pause and enter visual mode |
-| `u` | Undo the last cut |
-| `Ctrl+R` | Redo |
-| `:` | Enter command mode |
-| `/` | Enter search prompt |
-| `n` | Repeat search forward |
-| `N` | Repeat search backward |
-| `q` | Quit |
+Normal and Visual keys share one verb registry:
 
-## Visual mode
+| Verb | Normal | Visual | Count meaning |
+| --- | --- | --- | --- |
+| `seek-forward` | `l` | `l` | Move forward by `count * gap_ms` |
+| `seek-back` | `h` | `h` | Move backward by `count * gap_ms` |
+| `gap-up` | `k` | `k` | Move gap up `count` ladder steps |
+| `gap-down` | `j` | `j` | Move gap down `count` ladder steps |
+| `play-toggle` | `Space` | | Ignore count |
+| `visual-toggle` | `v` | `v` / `Esc` | Ignore count |
+| `cut-selection` | | `d` | Ignore count |
+| `undo` | `u` | | Repeat up to `count` times |
+| `redo` | `Ctrl+R` | | Repeat up to `count` times |
+| `search-prompt` | `/` | | Ignore count |
+| `search-next` | `n` | | Move `count` hits forward |
+| `search-prev` | `N` | | Move `count` hits backward |
+| `command-prompt` | `:` | | Ignore count |
 
-| Key | Action |
-| --- | --- |
-| `h` | Move the selection endpoint backward by the gap |
-| `l` | Move the selection endpoint forward by the gap |
-| `j` | Halve the gap |
-| `k` | Double the gap |
-| `/` | Search within the selected time section |
-| `n` | Move the cursor to the next hit in the searched section |
-| `N` | Move the cursor to the previous hit in the searched section |
-| `d` | Cut the selected range and return to normal mode |
-| `Esc` | Return to normal mode at the cursor time |
-| `v` | Return to normal mode at the cursor time |
+Normal mode has no `d` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, and `Ctrl+R`.
 
-Other keys, including `Space` and `:`, are ignored in visual mode. `d` with an empty selection changes nothing.
+## Count prefix
+
+In Normal and Visual modes, `1`..`9` starts a count and further `0`..`9` digits append; a leading `0` without a pending count is ignored. Counts saturate at `u32::MAX` without overflowing. A pending count is shown at the end of the bottom bar as `    [{count}]`.
+
+Any non-digit key consumes and clears the count. `Esc` with a pending count only clears the count and stays in the current mode. Entering `:` or `/` clears any pending count. Digits are ordinary text in Command and Search prompt modes.
 
 ## Search prompt
 
@@ -42,7 +35,7 @@ Other keys, including `Space` and `:`, are ignored in visual mode. `d` with an e
 | printable characters | Append to the search pattern, including Unicode |
 | `Backspace` | Delete the last character |
 | `Esc` | Cancel and return to normal mode |
-| `Enter` | Search forward; empty input cancels |
+| `Enter` | Run search; empty input cancels |
 
 ## Command mode
 
@@ -53,13 +46,21 @@ Other keys, including `Space` and `:`, are ignored in visual mode. `d` with an e
 | `Esc` | Cancel and return to normal mode |
 | `Enter` | Execute the command |
 
-| Command | Action |
+| Command | Aliases |
 | --- | --- |
-| `w` | Save the current timeline to the opened path |
-| `q` | Quit without saving |
-| `wq` | Save and quit |
+| `seek-forward [count]` | |
+| `seek-back [count]` | |
+| `gap-up [count]` | |
+| `gap-down [count]` | |
+| `search-next [count]` | `next` |
+| `search-prev [count]` | `prev` |
+| `undo [count]` | |
+| `redo [count]` | |
+| `write` | `w` |
+| `quit` | `q` |
+| `write-quit` | `wq` |
 
-Unknown commands show `E: unknown command` and return to normal mode. Save failures show `E: <message>`; the editor remains open.
+Unknown commands show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
 
 ## Global
 
@@ -67,11 +68,15 @@ Unknown commands show `E: unknown command` and return to normal mode. Save failu
 | --- | --- |
 | `Ctrl+C` | Restore the terminal and quit immediately from any mode |
 
-## Gap limits
+## Gap ladder
 
-| Limit | Value |
-| --- | --- |
-| Initial gap | `1000ms` |
-| Minimum gap | `10ms` |
-| Maximum gap | `3600000ms` |
-| Playback speed at 1000ms gap | `1x` |
+| Index | Gap | Label |
+| --- | --- | --- |
+| 0 | `10ms` | `0.01s` |
+| 1 | `100ms` | `0.1s` |
+| 2 | `1000ms` | `1s` |
+| 3 | `60000ms` | `1m` |
+| 4 | `3600000ms` | `1h` |
+| 5 | `86400000ms` | `1d` |
+
+The default is index 2 (`1s`). Playback is always fixed at 1x; gap only controls `h`/`l` jumps.

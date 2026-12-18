@@ -6,17 +6,15 @@ asciinema-vim --version
 asciinema-vim --help
 ```
 
-`asciinema-vim` opens an asciicast v3 recording and starts paused at `0.000s`. The terminal enters alternate screen with raw input and restores it on exit, panic, `q`, `:q`, `:wq`, or `Ctrl+C`.
+`asciinema-vim` opens an asciicast v3 recording and starts paused at `0.000s`. The terminal enters alternate screen with raw input and restores it on exit, panic, `:q`, `:quit`, `:wq`, `:write-quit`, or `Ctrl+C`.
 
 ## Bottom bar
 
-Normal mode shows the path, gap, current time and total time, separated by four spaces:
+Normal mode shows the path, gap label, current time and total time, separated by four spaces:
 
 ```text
 examples/demo-80x20.cast    1s    1.000s/5.000s
 ```
-
-A path under `$HOME` is displayed with `~`. The line is truncated from the right to the host width.
 
 Visual mode shows the selected range and current cursor time:
 
@@ -24,47 +22,87 @@ Visual mode shows the selected range and current cursor time:
 examples/demo-80x20.cast    1s    [1.000s-3.000s] 2.000s    3.000s/5.000s
 ```
 
-Command mode shows `:` and the input buffer. Temporary errors show `E: <message>` until the next key press.
+A path under `$HOME` is displayed with `~`. The line is truncated from the right to the host width.
+
+Times use a composite duration format with units `d`, `h`, `m`, `s` (1d = 24h, 1h = 60m, 1m = 60s, days are fixed 86400-second durations with no calendar or month/year conversion). Zero units are omitted. Seconds are shown with three decimal places when present; if the whole duration is zero it shows `0.000s`. Examples: `10ms` -> `0.010s`, `65s` -> `1m5.000s`, `1h5s` -> `1h5.000s`, `30d` -> `30d`.
+
+When a search has hits, the bar appends `[{index}/{total}]`, or `[-/{total}]` when the current time is not a hit time. While a numeric count prefix is pending in Normal or Visual mode, the bar appends `    [{count}]`.
+
+Command mode shows `:` and the input buffer, and the search prompt shows `/` and the input buffer. Temporary errors show `E: <message>` until the next key press.
 
 ## Playback
 
 The player starts stopped at `0.000s`; press `Space` to start. Reaching the end pauses at the total duration; pressing `Space` again restarts from zero.
 
-The gap controls both timeline jumps and playback speed. The default is `1s` (1x speed), with a minimum of `10ms` and a maximum of `3600000ms`.
+Playback always runs at fixed 1x speed along the original recording timeline. The gap only controls the `h`/`l` jump step.
 
-- `h` / `l` move backward or forward by the gap, clamped to the timeline.
-- `j` halves the gap and speed; `k` doubles them.
-- Seeking while playing keeps playback running from the new position.
-- Playback speed changes while playing re-anchor at the current position without jumping.
-- Recorded events play on their original timeline at the chosen speed.
+The gap is a fixed six-step ladder:
+
+| Index | Gap | Label |
+| --- | --- | --- |
+| 0 | 10ms | `0.01s` |
+| 1 | 100ms | `0.1s` |
+| 2 | 1000ms (default) | `1s` |
+| 3 | 60000ms | `1m` |
+| 4 | 3600000ms | `1h` |
+| 5 | 86400000ms | `1d` |
+
+`j` moves one step down and `k` moves one step up; at index 0 or 5 further steps are no-ops, and opposite steps within the ladder are strictly reversible. `h`/`l` jump by the current gap (multiplied by count) and clamp to `[0, total_ms]`. Seeking while playing re-anchors at the new position and continues at 1x; changing the gap while playing does not change the current position, playback anchor, or speed.
+
+## Count prefix
+
+In Normal and Visual modes, digits before a verb form a `[count]` prefix:
+
+- `1`..`9` starts a count; once a count is pending, `0`..`9` appends.
+- `0` with no pending count is ignored.
+- Counts accumulate with saturation at `u32::MAX`; they never overflow.
+- `Esc` with a pending count only clears the count and stays in the current mode.
+- Any non-digit key consumes and clears the pending count, even if the key is unbound or ignores count.
+- Entering `:` or `/` clears the pending count.
+- Digits are ordinary text in Command and Search input modes.
+
+Count meanings:
+
+- `seek-forward` / `seek-back`: distance is `count * gap_ms` (e.g. `5l` with a `1s` gap moves 5s; `5l` with a `1m` gap moves 5m).
+- `gap-up` / `gap-down`: move `count` steps up or down the gap ladder, clamped to indices 0..5.
+- `search-next` / `search-prev`: move `count` cached search hits. If fewer than `count` hits remain, the time and frame do not move and `E: pattern not found` is shown.
+- `undo` / `redo`: repeat up to `count` times, stopping when the stack is empty.
+- Other verbs ignore count and execute once.
 
 ## Editing
 
-Press `v` while paused (or playing, which pauses first) to enter visual mode. The anchor is the current time; `h`/`l` move the cursor endpoint. Press `d` to cut the selected range `(start, end]`.
+Press `v` while paused (or playing, which pauses first) to enter visual mode. The anchor is the current time; `h`/`l` move the cursor endpoint by the gap (multiplied by count). Press `d` to cut the selected range `(start, end]`; count is ignored for `d`.
 
 Cutting removes events in the range, shifts later events earlier, and inserts synthetic resize or restore events at the cut point so the frame after the cut matches the original frame at the end of the selection. Cutting to the end keeps the last `x` event moved to the cut start. `current_ms` becomes `min(start, new total)` and the editor returns to normal mode.
 
-`u` undoes the last cut and `Ctrl+R` redoes it. Visual and command modes ignore both keys.
+`u` undoes cuts and `Ctrl+R` redoes them; both accept counts. Visual and command modes do not bind them.
 
 ## Search
 
-Press `/` in normal mode to enter a literal search pattern. The pattern is case-sensitive and matches within a logical line: soft-wrapped physical rows are joined without a separator, while hard newlines still separate logical lines so a single-line pattern cannot cross them. Wide character tails are skipped and styled text matches by its rendered characters. Empty input cancels the prompt.
+Press `/` in normal mode to enter a literal search pattern. The pattern is case-sensitive and matches within a logical line: soft-wrapped physical rows are joined without a separator, while hard newlines separate logical lines so a single-line pattern cannot cross them. Wide character tails are skipped and styled text matches by its rendered characters. Empty input cancels the prompt.
 
-`Enter` scans the whole timeline and caches every hit time where the total number of pattern occurrences on the screen increases after all events at that timestamp are applied. In normal mode it jumps to the first hit after the current time. Pressing `n` and `N` only navigates the cached hit list backward and forward in time; it does not mutate events or history. Search pauses playback and does not wrap at either end. A failed search leaves the current frame and time unchanged and shows `E: pattern not found`.
+`Enter` scans the whole timeline and caches every hit time where the total number of pattern occurrences on the screen increases after all events at that timestamp are applied. In normal mode it jumps to the first hit after the current time. `n` and `N` navigate the cached hit list using the count prefix (default 1); they do not rescan or mutate events. Search pauses playback and does not wrap at either end. A failed search leaves the current frame and time unchanged and shows `E: pattern not found`.
 
-The bottom bar shows the hit list size and current hit index, for example `[2/3]`, or `[-/3]` when the current time is not a hit time.
+The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`. Visual mode ignores `/`, `n`, and `N`.
 
-In visual mode, `/` searches only the selected time section `[start, end]`. The visual anchor stays fixed, the cursor moves to the first hit in the section, and `n`/`N` move the cursor among hits in that section while remaining in visual mode, so the selected time range can be cut with `d`.
+## Commands
 
-The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`.
+Press `:` from normal mode. The command line accepts ASCII visible characters only; `Backspace` deletes, `Esc` cancels, and `Enter` executes. Command names and aliases come from the verb registry, with an optional decimal count argument (default 1; non-negative integer; overflow saturates):
 
-## Saving
+| Command | Aliases | Effect |
+| --- | --- | --- |
+| `:seek-forward [count]` | | Same as `[count]l` |
+| `:seek-back [count]` | | Same as `[count]h` |
+| `:gap-up [count]` | | Same as `[count]k` |
+| `:gap-down [count]` | | Same as `[count]j` |
+| `:search-next [count]` | `:next` | Same as `[count]n` |
+| `:search-prev [count]` | `:prev` | Same as `[count]N` |
+| `:undo [count]` | | Same as `[count]u` |
+| `:redo [count]` | | Same as `[count]Ctrl+R` |
+| `:write` | `:w` | Save the current timeline atomically |
+| `:quit` | `:q` | Quit without saving |
+| `:write-quit` | `:wq` | Save and exit |
 
-Press `:` from normal mode:
+Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:next 3` equals `3n`, `:undo 2` equals `2u`.
 
-- `:w` writes the current timeline atomically back to the opened path.
-- `:q` exits without saving.
-- `:wq` saves and exits.
-- `Esc` cancels command input.
-
-The command input accepts ASCII visible characters only. A save error keeps the editor open and shows the error in the bottom bar.
+Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `cut-selection`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures show `E: <message>` and keep the editor open.

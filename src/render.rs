@@ -60,12 +60,13 @@ impl Renderer {
         host_cols: usize,
         host_rows: usize,
         path: &Path,
-        gap_seconds: f64,
+        gap_label: &str,
         current_ms: i64,
         total_ms: i64,
         command: Option<&str>,
         search: Option<&str>,
         search_info: Option<(Option<usize>, usize)>,
+        pending_count: u32,
         visual: Option<(i64, i64, i64)>,
         message: Option<&str>,
     ) -> std::io::Result<()> {
@@ -180,21 +181,23 @@ impl Renderer {
             (None, None, _, Some(msg)) => format_message_line(msg, host_cols),
             (None, None, Some((start_ms, end_ms, cursor_ms)), _) => format_visual_line(
                 path,
-                gap_seconds,
+                gap_label,
                 start_ms,
                 end_ms,
                 cursor_ms,
                 total_ms,
                 host_cols,
                 search_info,
+                pending_count,
             ),
             (None, None, None, None) => format_bottom_line(
                 path,
-                gap_seconds,
+                gap_label,
                 current_ms,
                 total_ms,
                 host_cols,
                 search_info,
+                pending_count,
             ),
         };
         if self.prev_bottom.as_deref() != Some(bottom.as_str()) || layout_changed {
@@ -298,22 +301,24 @@ fn push_color(params: &mut Vec<String>, color: Color, fg: bool) {
 
 fn format_bottom_line(
     path: &Path,
-    gap_seconds: f64,
+    gap_label: &str,
     current_ms: i64,
     total_ms: i64,
     host_cols: usize,
     search_info: Option<(Option<usize>, usize)>,
+    pending_count: u32,
 ) -> String {
     let path_text = display_path(path);
     let cur_ms = current_ms.min(total_ms).max(0);
     let mut raw = format!(
-        "{}    {}    {:.3}s/{:.3}s",
+        "{}    {}    {}/{}",
         path_text,
-        format_gap(gap_seconds),
-        cur_ms as f64 / 1000.0,
-        total_ms as f64 / 1000.0
+        gap_label,
+        format_duration(cur_ms),
+        format_duration(total_ms.max(0))
     );
     raw.push_str(&search_suffix(search_info));
+    raw.push_str(&count_suffix(pending_count));
     raw.chars().take(host_cols).collect()
 }
 
@@ -325,30 +330,42 @@ fn search_suffix(search_info: Option<(Option<usize>, usize)>) -> String {
     }
 }
 
+fn count_suffix(count: u32) -> String {
+    if count > 0 {
+        format!("    [{}]", count)
+    } else {
+        String::new()
+    }
+}
+
 fn format_visual_line(
     path: &Path,
-    gap_seconds: f64,
+    gap_label: &str,
     start_ms: i64,
     end_ms: i64,
     cursor_ms: i64,
     total_ms: i64,
     host_cols: usize,
     search_info: Option<(Option<usize>, usize)>,
+    pending_count: u32,
 ) -> String {
     let path_text = display_path(path);
-    let len_ms = (end_ms - start_ms).max(0);
+    let start = start_ms.max(0);
+    let end = end_ms.max(0);
+    let len_ms = (end - start).max(0);
     let cur_ms = cursor_ms.min(total_ms).max(0);
     let mut raw = format!(
-        "{}    {}    [{:.3}s-{:.3}s] {:.3}s    {:.3}s/{:.3}s",
+        "{}    {}    [{}-{}] {}    {}/{}",
         path_text,
-        format_gap(gap_seconds),
-        start_ms as f64 / 1000.0,
-        end_ms as f64 / 1000.0,
-        len_ms as f64 / 1000.0,
-        cur_ms as f64 / 1000.0,
-        total_ms as f64 / 1000.0
+        gap_label,
+        format_duration(start),
+        format_duration(end),
+        format_duration(len_ms),
+        format_duration(cur_ms),
+        format_duration(total_ms.max(0))
     );
     raw.push_str(&search_suffix(search_info));
+    raw.push_str(&count_suffix(pending_count));
     raw.chars().take(host_cols).collect()
 }
 
@@ -370,12 +387,32 @@ fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-pub fn format_gap(seconds: f64) -> String {
-    if seconds.fract() == 0.0 {
-        format!("{}s", seconds as i64)
-    } else {
-        format!("{}s", seconds)
+pub fn format_duration(ms: i64) -> String {
+    let total_ms = ms.max(0);
+    let mut rem = total_ms;
+    let days = rem / 86_400_000;
+    rem %= 86_400_000;
+    let hours = rem / 3_600_000;
+    rem %= 3_600_000;
+    let minutes = rem / 60_000;
+    rem %= 60_000;
+
+    let mut out = String::new();
+    if days > 0 {
+        out.push_str(&format!("{}d", days));
     }
+    if hours > 0 {
+        out.push_str(&format!("{}h", hours));
+    }
+    if minutes > 0 {
+        out.push_str(&format!("{}m", minutes));
+    }
+    if rem > 0 || out.is_empty() {
+        let secs = rem / 1000;
+        let millis = rem % 1000;
+        out.push_str(&format!("{}.{:03}s", secs, millis));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -383,56 +420,119 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gap_formatting() {
-        assert_eq!(format_gap(1.0), "1s");
-        assert_eq!(format_gap(2.0), "2s");
-        assert_eq!(format_gap(0.5), "0.5s");
-        assert_eq!(format_gap(0.125), "0.125s");
+    fn duration_formatting_examples() {
+        assert_eq!(format_duration(0), "0.000s");
+        assert_eq!(format_duration(10), "0.010s");
+        assert_eq!(format_duration(1000), "1.000s");
+        assert_eq!(format_duration(11123), "11.123s");
+        assert_eq!(format_duration(60_000), "1m");
+        assert_eq!(format_duration(65_000), "1m5.000s");
+        assert_eq!(format_duration(3_605_000), "1h5.000s");
+        assert_eq!(format_duration(3_723_456), "1h2m3.456s");
+        assert_eq!(format_duration(90_061_000), "1d1h1m1.000s");
+        assert_eq!(format_duration(2_592_000_000), "30d");
+        assert_eq!(format_duration(2_595_723_456), "30d1h2m3.456s");
+        assert_eq!(format_duration(-50), "0.000s");
     }
 
     #[test]
     fn bottom_line_truncates_from_right() {
-        let line = format_bottom_line(Path::new("abc.cast"), 1.0, 1123, 29223, 10, None);
+        let line = format_bottom_line(Path::new("abc.cast"), "1s", 1123, 29223, 10, None, 0);
         assert_eq!(line.chars().count(), 10);
         assert_eq!(line, "abc.cast  ");
     }
 
     #[test]
     fn bottom_line_format() {
-        let line = format_bottom_line(Path::new("x.cast"), 1.0, 11123, 29223, 80, None);
+        let line = format_bottom_line(Path::new("x.cast"), "1s", 11123, 29223, 80, None, 0);
         assert_eq!(line, "x.cast    1s    11.123s/29.223s");
+        let line = format_bottom_line(Path::new("x.cast"), "0.01s", 0, 5000, 80, None, 0);
+        assert_eq!(line, "x.cast    0.01s    0.000s/5.000s");
+        let line = format_bottom_line(Path::new("x.cast"), "1d", 0, 5000, 80, None, 0);
+        assert_eq!(line, "x.cast    1d    0.000s/5.000s");
+        let line = format_bottom_line(
+            Path::new("x.cast"),
+            "1m",
+            3_723_456,
+            2_595_723_456,
+            100,
+            None,
+            0,
+        );
+        assert_eq!(line, "x.cast    1m    1h2m3.456s/30d1h2m3.456s");
     }
 
     #[test]
     fn bottom_line_shows_search_hits() {
         let line = format_bottom_line(
             Path::new("x.cast"),
-            1.0,
+            "1s",
             1000,
             5000,
             80,
             Some((Some(1), 3)),
+            0,
         );
         assert_eq!(line, "x.cast    1s    1.000s/5.000s    [2/3]");
-        let line = format_bottom_line(Path::new("x.cast"), 1.0, 2000, 5000, 80, Some((None, 3)));
+        let line = format_bottom_line(
+            Path::new("x.cast"),
+            "1s",
+            2000,
+            5000,
+            80,
+            Some((None, 3)),
+            0,
+        );
         assert_eq!(line, "x.cast    1s    2.000s/5.000s    [-/3]");
+    }
+
+    #[test]
+    fn bottom_line_shows_pending_count() {
+        let line = format_bottom_line(Path::new("x.cast"), "1s", 0, 5000, 80, None, 5);
+        assert_eq!(line, "x.cast    1s    0.000s/5.000s    [5]");
+        let line = format_bottom_line(
+            Path::new("x.cast"),
+            "1s",
+            1000,
+            5000,
+            80,
+            Some((Some(0), 3)),
+            12,
+        );
+        assert_eq!(line, "x.cast    1s    1.000s/5.000s    [1/3]    [12]");
     }
 
     #[test]
     fn visual_line_format() {
         let line = format_visual_line(
             Path::new("x.cast"),
-            0.5,
+            "0.1s",
             1000,
             2500,
             2500,
             5000,
             80,
             None,
+            0,
         );
         assert_eq!(
             line,
-            "x.cast    0.5s    [1.000s-2.500s] 1.500s    2.500s/5.000s"
+            "x.cast    0.1s    [1.000s-2.500s] 1.500s    2.500s/5.000s"
+        );
+        let line = format_visual_line(
+            Path::new("x.cast"),
+            "1s",
+            0,
+            1000,
+            1000,
+            5000,
+            80,
+            None,
+            3,
+        );
+        assert_eq!(
+            line,
+            "x.cast    1s    [0.000s-1.000s] 1.000s    1.000s/5.000s    [3]"
         );
     }
 
@@ -440,13 +540,14 @@ mod tests {
     fn visual_line_truncates_from_right() {
         let line = format_visual_line(
             Path::new("x.cast"),
-            1.0,
+            "1s",
             0,
             1000,
             1000,
             5000,
             20,
             None,
+            0,
         );
         assert_eq!(line.chars().count(), 20);
     }

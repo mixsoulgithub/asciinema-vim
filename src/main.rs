@@ -4,6 +4,7 @@ mod cut;
 mod render;
 mod replay;
 mod search;
+mod verbs;
 
 use app::{App, KeyCodeLike};
 use cast::Cast;
@@ -167,12 +168,13 @@ fn draw<W: Write>(
         host_cols as usize,
         host_rows as usize,
         path,
-        app.gap_ms as f64 / 1000.0,
+        app.gap_label(),
         app.current_ms,
         app.total_ms,
         command,
         search,
         search_info,
+        app.pending_count,
         visual,
         message,
     )?;
