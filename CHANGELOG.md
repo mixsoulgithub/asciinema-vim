@@ -2,6 +2,18 @@
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow semantic versioning.
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- highlight search matches and speed up seek/search
+- can read broken in end file
+- add standalone vt-render crate
+
+### Performance
+
+- reduce memory usage of large casts
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
@@ -30,6 +42,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 - save atomically back to asciicast v3 with :w, :q and :wq
 - include an 80x20 example cast and automated tests
 
+[0.4.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.1.0
