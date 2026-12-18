@@ -11,7 +11,7 @@
 - Video output fixes its canvas to the Vt size at `--from`: later resizes crop to the top-left when larger or pad with blank cells when smaller. `screenshot` uses the Vt size at `--at`.
 - Video times are sampled at `from + floor(k * 1000 / fps)` with `fps` in `1..=60`, original 1x timeline and no idle compression. Exports requesting more than 10,000,000 frames are rejected; use `--from`/`--to` for long recordings.
 - Header `term.theme` colors are parsed from `#rrggbb` values and 8- or 16-entry colon-separated palettes; malformed header themes fall back to the built-in default theme without failing the export.
-- Undo and redo store full event sequence clones, with no history size limit.
+- Undo and redo keep full event-sequence snapshots, but event code/data payloads are shared via `Arc<str>`, so each history step copies only event structures and newly created synthetic events; history has no size limit.
 - Playback is fixed at 1x on the original timeline; there is no independent or gap-linked speed control.
 - The gap ladder has six fixed levels from `10ms` (`0.01s`) to `1d` (`86400000ms`); count prefixes move multiple ladder steps at once.
 - Days in time displays are fixed 24-hour durations (`1d = 24h = 86400s`) with no calendar dates, daylight saving, months, or years; durations of 30 or more days show as integer days.

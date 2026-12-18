@@ -158,12 +158,10 @@ impl App {
         let state_s = cut::frame_state_with_index(cast, s, Some(&index))?;
         let state_e = cut::frame_state_with_index(cast, e, Some(&index))?;
         let new_events = cut::compute_cut_events(cast, s, e, &state_s, &state_e);
+        let old_events = std::mem::replace(&mut cast.events, new_events);
 
-        self.undo_stack.push(UndoState {
-            events: cast.events.clone(),
-        });
+        self.undo_stack.push(UndoState { events: old_events });
         self.redo_stack.clear();
-        cast.events = new_events;
 
         self.total_ms = cast.total_ms();
         self.current_ms = s.min(self.total_ms);
@@ -177,13 +175,7 @@ impl App {
         Ok(())
     }
 
-    fn restore_history(
-        &mut self,
-        cast: &mut Cast,
-        events: Vec<Event>,
-        now: Instant,
-    ) -> Result<(), String> {
-        cast.events = events;
+    fn finish_history_change(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         self.total_ms = cast.total_ms();
         self.current_ms = self.current_ms.min(self.total_ms);
         self.search_state = None;
@@ -201,20 +193,18 @@ impl App {
 
     fn undo(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         if let Some(state) = self.undo_stack.pop() {
-            self.redo_stack.push(UndoState {
-                events: cast.events.clone(),
-            });
-            self.restore_history(cast, state.events, now)?;
+            let current = std::mem::replace(&mut cast.events, state.events);
+            self.redo_stack.push(UndoState { events: current });
+            self.finish_history_change(cast, now)?;
         }
         Ok(())
     }
 
     fn redo(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         if let Some(state) = self.redo_stack.pop() {
-            self.undo_stack.push(UndoState {
-                events: cast.events.clone(),
-            });
-            self.restore_history(cast, state.events, now)?;
+            let current = std::mem::replace(&mut cast.events, state.events);
+            self.undo_stack.push(UndoState { events: current });
+            self.finish_history_change(cast, now)?;
         }
         Ok(())
     }
@@ -1287,9 +1277,15 @@ mod tests {
     fn save_command_after_cut_and_undo_roundtrips() {
         let path = temp_path("cut_save.cast");
         let initial = timeline_cast();
-        std::fs::write(&path, initial.to_v3_string().unwrap()).unwrap();
+        let initial_text = initial.to_v3_string().unwrap();
+        std::fs::write(&path, &initial_text).unwrap();
         let mut cast = Cast::load(&path).unwrap();
         let original_events = cast.events.clone();
+        // clone 只复制事件结构,code/data payload 共享同一分配
+        for (a, b) in cast.events.iter().zip(&original_events) {
+            assert!(Arc::ptr_eq(&a.code, &b.code));
+            assert!(Arc::ptr_eq(&a.data, &b.data));
+        }
         let mut app = App::new(&cast);
 
         // 剪切 [1000,2000]
@@ -1306,6 +1302,7 @@ mod tests {
         assert!(matches!(action, Action::Continue));
         assert!(app.message.is_none());
         let saved_events = cast.events.clone();
+        let cut_text = std::fs::read_to_string(&path).unwrap();
         let reloaded = Cast::load(&path).unwrap();
         assert_eq!(reloaded.events, saved_events);
         assert_eq!(reloaded.header.raw, cast.header.raw);
@@ -1323,14 +1320,27 @@ mod tests {
             assert_eq!(in_mem.vt.cursor(), from_disk.vt.cursor());
         }
 
-        // u 撤销后再保存,文件恢复原始事件
+        // u 撤销后再保存,文件逐字节恢复原始内容且共享旧 payload
         press(&mut app, &mut cast, KeyCodeLike::Char('u'));
         assert_eq!(cast.events, original_events);
+        for (a, b) in cast.events.iter().zip(&original_events) {
+            assert!(Arc::ptr_eq(&a.code, &b.code));
+            assert!(Arc::ptr_eq(&a.data, &b.data));
+        }
         press(&mut app, &mut cast, KeyCodeLike::Char(':'));
         press(&mut app, &mut cast, KeyCodeLike::Char('w'));
         press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial_text);
         let reloaded_undo = Cast::load(&path).unwrap();
         assert_eq!(reloaded_undo.events, original_events);
+
+        // Ctrl+R 重做后保存,内容与剪切后保存结果逐字节一致
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, saved_events);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut_text);
 
         let _ = std::fs::remove_file(&path);
     }

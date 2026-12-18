@@ -1,6 +1,7 @@
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -15,8 +16,8 @@ pub struct Header {
 pub struct Event {
     // 距文件开始的绝对时间,毫秒
     pub t_ms: i64,
-    pub code: String,
-    pub data: String,
+    pub code: Arc<str>,
+    pub data: Arc<str>,
     // 事件前紧邻的 # 注释行原始文本,不含换行
     pub comments_before: Vec<String>,
 }
@@ -53,22 +54,21 @@ pub struct Cast {
     pub from_disk: bool,
 }
 
-struct RawLine<'a> {
-    no: usize,
-    bytes: &'a [u8],
-    start: usize,
-    has_newline: bool,
-}
-
 enum ParsedLine {
     Blank,
     Comment,
     TruncatedComment,
     Event {
         interval: f64,
-        code: String,
-        data: String,
+        code: Arc<str>,
+        data: Arc<str>,
     },
+}
+
+struct PendingError {
+    message: String,
+    line: usize,
+    line_start: usize,
 }
 
 fn is_blank_line(bytes: &[u8]) -> bool {
@@ -80,7 +80,7 @@ fn is_blank_line(bytes: &[u8]) -> bool {
     }
 }
 
-fn parse_event_fields(line: &str) -> Result<(f64, String, String), String> {
+fn parse_event_fields(line: &str) -> Result<(f64, Arc<str>, Arc<str>), String> {
     let value: Value =
         serde_json::from_str(line).map_err(|e| format!("invalid event JSON: {}", e))?;
     let arr = value
@@ -100,7 +100,72 @@ fn parse_event_fields(line: &str) -> Result<(f64, String, String), String> {
     let data = arr[2]
         .as_str()
         .ok_or_else(|| "data must be a string".to_string())?;
-    Ok((interval, code.to_string(), data.to_string()))
+    Ok((interval, shared_code(code), shared_data(data)))
+}
+
+fn shared_code(code: &str) -> Arc<str> {
+    static OUT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("o"));
+    static INPUT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("i"));
+    static MARKER: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("m"));
+    static RESIZE: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("r"));
+    static EXIT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("x"));
+    match code {
+        "o" => OUT.clone(),
+        "i" => INPUT.clone(),
+        "m" => MARKER.clone(),
+        "r" => RESIZE.clone(),
+        "x" => EXIT.clone(),
+        _ => Arc::from(code),
+    }
+}
+
+fn shared_data(data: &str) -> Arc<str> {
+    static EMPTY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
+    if data.is_empty() {
+        EMPTY.clone()
+    } else {
+        Arc::from(data)
+    }
+}
+
+fn parse_header(header_line: &str) -> Result<Header, String> {
+    // 解析 header,要求是 JSON object 且 version 为 3
+    let header_value: Value = serde_json::from_str(header_line)
+        .map_err(|e| format!("line 1: invalid header JSON: {}", e))?;
+    let header_obj = header_value
+        .as_object()
+        .ok_or_else(|| "line 1: header must be a JSON object".to_string())?;
+
+    let version = header_obj
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "line 1: missing or invalid version".to_string())?;
+    if version != 3 {
+        return Err(format!("line 1: unsupported version {}, expected 3", version));
+    }
+
+    let term = header_obj
+        .get("term")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "line 1: missing term object".to_string())?;
+    let cols = term
+        .get("cols")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| "line 1: term.cols must be a positive integer".to_string())?
+        as usize;
+    let rows = term
+        .get("rows")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| "line 1: term.rows must be a positive integer".to_string())?
+        as usize;
+
+    Ok(Header {
+        raw: header_line.to_string(),
+        cols,
+        rows,
+    })
 }
 
 impl Cast {
@@ -109,134 +174,110 @@ impl Cast {
     }
 
     pub fn load(path: &Path) -> Result<Cast, String> {
-        let bytes = std::fs::read(path)
+        let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-        let mut cast = Cast::parse_bytes(path, &bytes)?;
+        let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut cast = Cast::parse_reader(path, BufReader::new(file), file_len)?;
         cast.from_disk = true;
         Ok(cast)
     }
 
     #[allow(dead_code)]
     pub fn parse(path: &Path, text: &str) -> Result<Cast, String> {
-        Cast::parse_bytes(path, text.as_bytes())
+        Cast::parse_reader(path, std::io::Cursor::new(text.as_bytes()), 0)
     }
 
-    // 按字节逐行解析,只容忍最后一条非空内容上的截断错误
-    fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<Cast, String> {
-        let original_len = bytes.len();
-        // 文件尾部的 NUL 串视为截断残留,先剥掉
-        let mut body_end = original_len;
-        while body_end > 0 && bytes[body_end - 1] == 0 {
-            body_end -= 1;
-        }
-        let had_trailing_nuls = body_end < original_len;
-        let body = &bytes[..body_end];
-
-        let mut raw_lines: Vec<RawLine> = Vec::new();
-        let mut offset = 0usize;
-        let mut line_no = 1usize;
-        while offset < body.len() {
-            let (line_end, next_offset, has_newline) =
-                match body[offset..].iter().position(|&b| b == b'\n') {
-                    Some(i) => {
-                        let end = offset + i;
-                        (end, end + 1, true)
-                    }
-                    None => (body.len(), body.len(), false),
-                };
-            let mut line_bytes = &body[offset..line_end];
-            // 保持 str::lines 对残余 \r 的处理语义
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes = &line_bytes[..line_bytes.len() - 1];
-            }
-            raw_lines.push(RawLine {
-                no: line_no,
-                bytes: line_bytes,
-                start: offset,
-                has_newline,
-            });
-            offset = next_offset;
-            line_no += 1;
-        }
-
-        let header_raw = raw_lines
-            .first()
-            .ok_or_else(|| "line 1: missing header".to_string())?;
-        let header_line = std::str::from_utf8(header_raw.bytes)
-            .map_err(|e| format!("line 1: invalid header UTF-8: {}", e))?;
-
-        // 解析 header,要求是 JSON object 且 version 为 3
-        let header_value: Value = serde_json::from_str(header_line)
-            .map_err(|e| format!("line 1: invalid header JSON: {}", e))?;
-        let header_obj = header_value
-            .as_object()
-            .ok_or_else(|| "line 1: header must be a JSON object".to_string())?;
-
-        let version = header_obj
-            .get("version")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "line 1: missing or invalid version".to_string())?;
-        if version != 3 {
-            return Err(format!("line 1: unsupported version {}, expected 3", version));
-        }
-
-        let term = header_obj
-            .get("term")
-            .and_then(Value::as_object)
-            .ok_or_else(|| "line 1: missing term object".to_string())?;
-        let cols = term
-            .get("cols")
-            .and_then(Value::as_u64)
-            .filter(|v| *v > 0)
-            .ok_or_else(|| "line 1: term.cols must be a positive integer".to_string())?
-            as usize;
-        let rows = term
-            .get("rows")
-            .and_then(Value::as_u64)
-            .filter(|v| *v > 0)
-            .ok_or_else(|| "line 1: term.rows must be a positive integer".to_string())?
-            as usize;
-
-        let header = Header {
-            raw: header_line.to_string(),
-            cols,
-            rows,
+    // 流式按字节读行解析,只容忍最后一条非空内容上的截断错误
+    fn parse_reader<R: BufRead>(
+        path: &Path,
+        mut reader: R,
+        file_len_hint: usize,
+    ) -> Result<Cast, String> {
+        let initial_capacity = if file_len_hint > 0 {
+            (file_len_hint / 300).max(16)
+        } else {
+            0
         };
-
-        let last_content_idx = raw_lines
-            .iter()
-            .enumerate()
-            .skip(1)
-            .rev()
-            .find(|(_, line)| !is_blank_line(line.bytes))
-            .map(|(idx, _)| idx);
-
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(initial_capacity);
         let mut pending_comments: Vec<String> = Vec::new();
         let mut trailing_comments: Vec<String> = Vec::new();
+        let mut header: Option<Header> = None;
         let mut cumulative_seconds = 0.0_f64;
         let mut last_t_ms: Option<i64> = None;
         let mut recovered: Option<Recovery> = None;
+        let mut pending_error: Option<PendingError> = None;
 
-        for (idx, raw) in raw_lines.iter().enumerate().skip(1) {
-            let is_last_content = last_content_idx == Some(idx);
-            let make_recovery = || Recovery {
-                line: raw.no,
-                dropped_lines: raw_lines[idx..]
-                    .iter()
-                    .filter(|line| !is_blank_line(line.bytes))
-                    .count(),
-                dropped_bytes: original_len - raw.start,
-            };
+        let mut buf = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut line_no = 1usize;
+        let mut body_line_count = 0usize;
+        let mut body_ends_newline = false;
+        let mut trailing_nul_count = 0usize;
+
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            let line_start = total_bytes;
+            total_bytes += n;
+
+            let has_newline = buf.last() == Some(&b'\n');
+            if has_newline {
+                buf.pop();
+            }
+            let mut nul_stripped_here = 0usize;
+            if !has_newline {
+                // 只在文件末尾的无换行块上剥离尾部 NUL 串
+                let mut trimmed = buf.len();
+                while trimmed > 0 && buf[trimmed - 1] == 0 {
+                    trimmed -= 1;
+                }
+                nul_stripped_here = buf.len() - trimmed;
+                if nul_stripped_here > 0 {
+                    trailing_nul_count += nul_stripped_here;
+                    buf.truncate(trimmed);
+                }
+            }
+            // 保持 str::lines 对残余 \r 的处理语义
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            if !has_newline && nul_stripped_here == n {
+                // 整个末尾块都是 NUL 残留,不构成 body 行
+                continue;
+            }
+
+            body_line_count += 1;
+            body_ends_newline = has_newline;
+            let current_line_no = line_no;
+            line_no += 1;
+
+            if let Some(err) = &pending_error {
+                if !is_blank_line(&buf) {
+                    return Err(err.message.clone());
+                }
+                continue;
+            }
+
+            if header.is_none() {
+                let line = std::str::from_utf8(&buf)
+                    .map_err(|e| format!("line 1: invalid header UTF-8: {}", e))?;
+                header = Some(parse_header(line)?);
+                continue;
+            }
 
             let parsed = (|| -> Result<ParsedLine, String> {
-                let line = std::str::from_utf8(raw.bytes)
+                let line = std::str::from_utf8(&buf)
                     .map_err(|e| format!("invalid UTF-8: {}", e))?;
                 if line.trim().is_empty() {
                     return Ok(ParsedLine::Blank);
                 }
                 if line.starts_with('#') {
-                    if is_last_content && !raw.has_newline {
+                    if !has_newline {
                         return Ok(ParsedLine::TruncatedComment);
                     }
                     return Ok(ParsedLine::Comment);
@@ -249,43 +290,44 @@ impl Cast {
                 })
             })();
 
-            let parsed = match parsed {
-                Ok(parsed) => parsed,
-                Err(msg) => {
-                    let msg = format!("line {}: {}", raw.no, msg);
-                    if is_last_content {
-                        recovered = Some(make_recovery());
-                        break;
-                    }
-                    return Err(msg);
-                }
-            };
-
             match parsed {
-                ParsedLine::Blank => {}
-                ParsedLine::Comment => {
-                    let line = std::str::from_utf8(raw.bytes).unwrap();
+                Ok(ParsedLine::Blank) => {}
+                Ok(ParsedLine::Comment) => {
+                    let line = std::str::from_utf8(&buf).unwrap();
                     pending_comments.push(line.to_string());
                 }
-                ParsedLine::TruncatedComment => {
-                    recovered = Some(make_recovery());
-                    break;
+                Err(msg) => {
+                    pending_error = Some(PendingError {
+                        message: format!("line {}: {}", current_line_no, msg),
+                        line: current_line_no,
+                        line_start,
+                    });
                 }
-                ParsedLine::Event {
+                Ok(ParsedLine::TruncatedComment) => {
+                    pending_error = Some(PendingError {
+                        message: format!("line {}: truncated comment", current_line_no),
+                        line: current_line_no,
+                        line_start,
+                    });
+                }
+                Ok(ParsedLine::Event {
                     interval,
                     code,
                     data,
-                } => {
+                }) => {
                     let next_cumulative = cumulative_seconds + interval;
                     let t_ms = (next_cumulative * 1000.0).round() as i64;
                     if let Some(prev) = last_t_ms {
                         if t_ms < prev {
-                            let msg = format!("line {}: timestamp moved backwards", raw.no);
-                            if is_last_content {
-                                recovered = Some(make_recovery());
-                                break;
-                            }
-                            return Err(msg);
+                            pending_error = Some(PendingError {
+                                message: format!(
+                                    "line {}: timestamp moved backwards",
+                                    current_line_no
+                                ),
+                                line: current_line_no,
+                                line_start,
+                            });
+                            continue;
                         }
                     }
                     cumulative_seconds = next_cumulative;
@@ -300,21 +342,28 @@ impl Cast {
             }
         }
 
-        if recovered.is_none() && had_trailing_nuls {
-            let (line, dropped_lines) = if body.is_empty() {
+        if let Some(err) = pending_error {
+            recovered = Some(Recovery {
+                line: err.line,
+                dropped_lines: 1,
+                dropped_bytes: total_bytes - err.line_start,
+            });
+        } else if trailing_nul_count > 0 {
+            let (line, dropped_lines) = if body_line_count == 0 {
                 (1, 1)
-            } else if body.ends_with(b"\n") {
-                (raw_lines.len() + 1, 1)
+            } else if body_ends_newline {
+                (body_line_count + 1, 1)
             } else {
-                (raw_lines.len(), 0)
+                (body_line_count, 0)
             };
             recovered = Some(Recovery {
                 line,
                 dropped_lines,
-                dropped_bytes: original_len - body_end,
+                dropped_bytes: trailing_nul_count,
             });
         }
 
+        let header = header.ok_or_else(|| "line 1: missing header".to_string())?;
         // 没有后续事件的注释归入 trailing_comments
         trailing_comments.extend(pending_comments);
 
@@ -347,9 +396,9 @@ impl Cast {
                 out.push('\n');
             }
             let secs = (event.t_ms - prev_ms) as f64 / 1000.0;
-            let code = serde_json::to_string(&event.code)
+            let code = serde_json::to_string(event.code.as_ref())
                 .map_err(|e| format!("cannot serialize code: {}", e))?;
-            let data = serde_json::to_string(&event.data)
+            let data = serde_json::to_string(event.data.as_ref())
                 .map_err(|e| format!("cannot serialize data: {}", e))?;
             out.push_str(&format!("[{:.3}, {}, {}]\n", secs, code, data));
             prev_ms = event.t_ms;
@@ -450,8 +499,8 @@ mod tests {
     fn unknown_code_is_preserved() {
         let text = format!("{}\n[0.1, \"zz\", \"data\"]\n", header());
         let cast = Cast::parse(Path::new("x.cast"), &text).unwrap();
-        assert_eq!(cast.events[0].code, "zz");
-        assert_eq!(cast.events[0].data, "data");
+        assert_eq!(cast.events[0].code.as_ref(), "zz");
+        assert_eq!(cast.events[0].data.as_ref(), "data");
     }
 
     #[test]
@@ -492,7 +541,7 @@ mod tests {
         assert_eq!(reloaded.header.raw, raw_header);
         assert_eq!(reloaded.events, original.events);
         assert_eq!(reloaded.trailing_comments, original.trailing_comments);
-        assert!(reloaded.events.iter().any(|e| e.code == "zz"));
+        assert!(reloaded.events.iter().any(|e| e.code.as_ref() == "zz"));
     }
 
     #[test]
@@ -514,7 +563,7 @@ mod tests {
         let text = format!("{}{}", prefix, tail);
         let cast = Cast::parse(Path::new("x.cast"), &text).unwrap();
         assert_eq!(cast.events.len(), 1);
-        assert_eq!(cast.events[0].data, "ok");
+        assert_eq!(cast.events[0].data.as_ref(), "ok");
         assert_eq!(cast.events[0].t_ms, 500);
         let recovery = cast.recovered.unwrap();
         assert_eq!(recovery.line, 3);
@@ -534,7 +583,7 @@ mod tests {
 
         let cast = Cast::load(&path).unwrap();
         assert_eq!(cast.events.len(), 1);
-        assert_eq!(cast.events[0].data, "a");
+        assert_eq!(cast.events[0].data.as_ref(), "a");
         let recovery = cast.recovered.unwrap();
         assert_eq!(recovery.line, 3);
         assert_eq!(recovery.dropped_lines, 1);
@@ -648,6 +697,35 @@ mod tests {
         assert!(reloaded.recovered.is_none());
         assert_eq!(reloaded.events, cast.events);
         assert_eq!(reloaded.trailing_comments, cast.trailing_comments);
+    }
+
+    #[test]
+    fn streaming_load_handles_no_trailing_newline_and_header_nuls() {
+        let path = temp_file_path("stream_no_newline");
+        let text = format!(
+            "{}\n[0.1, \"o\", \"a\"]\n[0.2, \"o\", \"b\"]",
+            header()
+        );
+        std::fs::write(&path, &text).unwrap();
+        let cast = Cast::load(&path).unwrap();
+        assert_eq!(cast.events.len(), 2);
+        assert!(cast.recovered.is_none());
+        assert_eq!(cast.events[1].data.as_ref(), "b");
+        let _ = std::fs::remove_file(&path);
+
+        // header 行尾 NUL 串也按尾部残留剥离
+        let path = temp_file_path("stream_header_nul");
+        let mut bytes = header().as_bytes().to_vec();
+        bytes.extend_from_slice(&[0, 0, 0]);
+        std::fs::write(&path, &bytes).unwrap();
+        let cast = Cast::load(&path).unwrap();
+        assert_eq!(cast.header.raw, header());
+        assert!(cast.events.is_empty());
+        let recovery = cast.recovered.unwrap();
+        assert_eq!(recovery.line, 1);
+        assert_eq!(recovery.dropped_lines, 0);
+        assert_eq!(recovery.dropped_bytes, 3);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn temp_file_path(tag: &str) -> PathBuf {

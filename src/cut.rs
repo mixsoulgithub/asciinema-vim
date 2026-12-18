@@ -1,6 +1,7 @@
 use crate::cast::{Cast, Event};
 use crate::replay::Replay;
 use crate::timeline::TimelineIndex;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
@@ -49,8 +50,8 @@ pub fn compute_cut_events(
         if (state_s.cols, state_s.rows) != (state_e.cols, state_e.rows) {
             new_events.push(Event {
                 t_ms: s,
-                code: "r".to_string(),
-                data: format!("{}x{}", state_e.cols, state_e.rows),
+                code: Arc::from("r"),
+                data: Arc::from(format!("{}x{}", state_e.cols, state_e.rows)),
                 comments_before: Vec::new(),
             });
         }
@@ -62,8 +63,8 @@ pub fn compute_cut_events(
             data.push_str(&state_e.dump);
             new_events.push(Event {
                 t_ms: s,
-                code: "o".to_string(),
-                data,
+                code: Arc::from("o"),
+                data: Arc::from(data),
                 comments_before: Vec::new(),
             });
         }
@@ -75,7 +76,7 @@ pub fn compute_cut_events(
     } else {
         // 剪到末尾时不补帧,只保留 removed 中最后一个 x 事件并重定位到 s
         let removed = &cast.events[prefix_end..suffix_start];
-        if let Some(x_event) = removed.iter().rev().find(|ev| ev.code == "x") {
+        if let Some(x_event) = removed.iter().rev().find(|ev| ev.code.as_ref() == "x") {
             let mut relocated = x_event.clone();
             relocated.t_ms = s;
             new_events.push(relocated);
@@ -105,8 +106,8 @@ mod tests {
                 .iter()
                 .map(|(t, code, data)| Event {
                     t_ms: *t,
-                    code: (*code).to_string(),
-                    data: (*data).to_string(),
+                    code: Arc::from(*code),
+                    data: Arc::from(*data),
                     comments_before: Vec::new(),
                 })
                 .collect(),
@@ -188,20 +189,24 @@ mod tests {
         let events = compute_cut_events(&cast, 1000, 2000, &state_s, &state_e);
         let synthetic: Vec<(&str, i64)> = events
             .iter()
-            .filter(|e| e.t_ms == 1000 && (e.code == "r" || e.code == "o"))
-            .filter(|e| e.data.starts_with("\u{1b}c") || e.code == "r")
-            .map(|e| (e.code.as_str(), e.t_ms))
+            .filter(|e| {
+                e.t_ms == 1000 && (e.code.as_ref() == "r" || e.code.as_ref() == "o")
+            })
+            .filter(|e| e.data.starts_with("\u{1b}c") || e.code.as_ref() == "r")
+            .map(|e| (e.code.as_ref(), e.t_ms))
             .collect();
         // prefix 里本来就有 t=1000 的 o,合成 resize 与合成 o 位于其后
         assert_eq!(synthetic, vec![("r", 1000), ("o", 1000)]);
         // 合成 resize 位于合成 o 之前
         let r_idx = events
             .iter()
-            .position(|e| e.t_ms == 1000 && e.code == "r")
+            .position(|e| e.t_ms == 1000 && e.code.as_ref() == "r")
             .unwrap();
         let o_idx = events
             .iter()
-            .position(|e| e.t_ms == 1000 && e.code == "o" && e.data.starts_with("\u{1b}c"))
+            .position(|e| {
+                e.t_ms == 1000 && e.code.as_ref() == "o" && e.data.starts_with("\u{1b}c")
+            })
             .unwrap();
         assert!(r_idx < o_idx);
 
@@ -241,10 +246,12 @@ mod tests {
         // t=1000 保留,t=2000 的原事件删除,由 t=1000 的合成 o 还原 Frame(2000)
         assert!(events
             .iter()
-            .any(|e| e.t_ms == 1000 && e.code == "o" && e.data == "S"));
-        assert!(!events
-            .iter()
-            .any(|e| e.code == "o" && (e.data == "E1" || e.data == "E2")));
+            .any(|e| e.t_ms == 1000
+                && e.code.as_ref() == "o"
+                && e.data.as_ref() == "S"));
+        assert!(!events.iter().any(|e| {
+            e.code.as_ref() == "o" && (e.data.as_ref() == "E1" || e.data.as_ref() == "E2")
+        }));
 
         let cut_cast = Cast {
             events,
@@ -279,9 +286,9 @@ mod tests {
         let events = compute_cut_events(&cast, 1000, 3000, &state_s, &state_e);
 
         assert_eq!(events.len(), 3);
-        assert_eq!(events[2].code, "x");
+        assert_eq!(events[2].code.as_ref(), "x");
         assert_eq!(events[2].t_ms, 1000);
-        assert_eq!(events[2].data, "exit-raw");
+        assert_eq!(events[2].data.as_ref(), "exit-raw");
         let cut_cast = Cast {
             events,
             ..cast.clone()
@@ -347,22 +354,22 @@ mod tests {
 
         let events = compute_cut_events(&cast, 1000, 2000, &same, &same);
         // prefix 0,1000 + suffix 3000-1000=2000,无合成事件
-        assert!(events.iter().all(|e| e.code == "o"));
+        assert!(events.iter().all(|e| e.code.as_ref() == "o"));
         let times: Vec<i64> = events.iter().map(|e| e.t_ms).collect();
         assert_eq!(times, vec![0, 1000, 2000]);
 
         let events = compute_cut_events(&cast, 1000, 2000, &same, &resized_only);
         let synthetic: Vec<(&str, &str)> = events
             .iter()
-            .filter(|e| e.code == "r" || e.data.starts_with('\u{1b}'))
-            .map(|e| (e.code.as_str(), e.data.as_str()))
+            .filter(|e| e.code.as_ref() == "r" || e.data.starts_with('\u{1b}'))
+            .map(|e| (e.code.as_ref(), e.data.as_ref()))
             .collect();
         assert_eq!(synthetic, vec![("r", "10x3")]);
 
         let events = compute_cut_events(&cast, 1000, 2000, &same, &changed);
-        let codes: Vec<&str> = events.iter().map(|e| e.code.as_str()).collect();
+        let codes: Vec<&str> = events.iter().map(|e| e.code.as_ref()).collect();
         assert_eq!(codes, vec!["o", "o", "r", "o", "o"]);
-        assert_eq!(events[2].data, "10x3");
-        assert_eq!(events[3].data, "\u{1b}cX");
+        assert_eq!(events[2].data.as_ref(), "10x3");
+        assert_eq!(events[3].data.as_ref(), "\u{1b}cX");
     }
 }

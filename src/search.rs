@@ -366,8 +366,8 @@ mod tests {
                 t += 1;
                 events.push(Event {
                     t_ms: t,
-                    code: "i".to_string(),
-                    data: "x".to_string(),
+                    code: std::sync::Arc::from("i"),
+                    data: std::sync::Arc::from("x"),
                     comments_before: Vec::new(),
                 });
             }
@@ -659,22 +659,22 @@ mod tests {
         };
         let mut events = vec![Event {
             t_ms: 0,
-            code: "o".to_string(),
-            data: "needle".to_string(),
+            code: std::sync::Arc::from("o"),
+            data: std::sync::Arc::from("needle"),
             comments_before: Vec::new(),
         }];
         for t in 1..=1000 {
             events.push(Event {
                 t_ms: t,
-                code: "i".to_string(),
-                data: "x".to_string(),
+                code: std::sync::Arc::from("i"),
+                data: std::sync::Arc::from("x"),
                 comments_before: Vec::new(),
             });
         }
         events.push(Event {
             t_ms: 1001,
-            code: "o".to_string(),
-            data: "\r\nneedle".to_string(),
+            code: std::sync::Arc::from("o"),
+            data: std::sync::Arc::from("\r\nneedle"),
             comments_before: Vec::new(),
         });
         let index = TimelineIndex::build(&events, &header).unwrap();

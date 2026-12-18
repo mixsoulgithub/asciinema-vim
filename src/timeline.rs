@@ -50,7 +50,7 @@ impl TimelineIndex {
             while idx < events.len() && events[idx].t_ms == t_ms {
                 let event = &events[idx];
                 let effect = apply_event(&mut vt, event, idx)?;
-                if event.code == "o" {
+                if event.code.as_ref() == "o" {
                     bytes_since += event.data.len();
                 }
                 events_since += 1;
@@ -329,6 +329,7 @@ fn take_i64(bytes: &[u8], pos: &mut usize) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::cast::Cast;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn header() -> Header {
@@ -342,8 +343,8 @@ mod tests {
     fn event(t_ms: i64, code: &str, data: &str) -> Event {
         Event {
             t_ms,
-            code: code.to_string(),
-            data: data.to_string(),
+            code: Arc::from(code),
+            data: Arc::from(data),
             comments_before: Vec::new(),
         }
     }

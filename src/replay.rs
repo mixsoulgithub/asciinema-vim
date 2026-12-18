@@ -149,7 +149,7 @@ pub(crate) fn apply_event(
     event: &Event,
     idx: usize,
 ) -> Result<EventEffect, String> {
-    match event.code.as_str() {
+    match event.code.as_ref() {
         "o" => {
             let lines = vt.feed_str(&event.data).lines;
             Ok(EventEffect {
