@@ -1,0 +1,24 @@
+[package]
+name = "vt-render"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal cell grid to RGBA frame rasterizer using swash, fontdb and tiny-skia"
+license = "MIT"
+readme = "README.md"
+keywords = ["terminal", "renderer", "font", "raster", "asciicast"]
+categories = ["rendering", "graphics"]
+
+[dependencies]
+fontdb = "=0.24.0"
+swash = "=0.2.7"
+tiny-skia = "=0.11.4"
+image = { version = "=0.25.10", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }
+
+[features]
+default = ["encode"]
+encode = ["dep:image"]
+
+[[example]]
+name = "render_sample"
+path = "examples/render_sample.rs"
+required-features = ["encode"]
