@@ -13,9 +13,13 @@ pub enum VerbId {
     SearchNext,
     SearchPrev,
     CommandPrompt,
+    GotoStart,
+    GotoEnd,
+    GotoPercent,
     Write,
     Quit,
     WriteQuit,
+    Set,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +28,7 @@ pub enum CountMode {
     Steps,
     RepeatMatches,
     RepeatTimes,
+    Percent,
     Ignore,
 }
 
@@ -49,7 +54,7 @@ pub struct VerbSpec {
     pub visual_keys: &'static [Key],
     pub count_mode: CountMode,
     pub colon_enabled: bool,
-    #[allow(dead_code)]
+    pub usage: &'static str,
     pub summary: &'static str,
 }
 
@@ -62,6 +67,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[Key::Char('l')],
         count_mode: CountMode::MultiplyGap,
         colon_enabled: true,
+        usage: "seek-forward [count]",
         summary: "Seek forward by count gaps",
     },
     VerbSpec {
@@ -72,6 +78,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[Key::Char('h')],
         count_mode: CountMode::MultiplyGap,
         colon_enabled: true,
+        usage: "seek-back [count]",
         summary: "Seek backward by count gaps",
     },
     VerbSpec {
@@ -82,6 +89,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[Key::Char('k')],
         count_mode: CountMode::Steps,
         colon_enabled: true,
+        usage: "gap-up [count]",
         summary: "Move gap up the base ladder by count steps",
     },
     VerbSpec {
@@ -92,6 +100,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[Key::Char('j')],
         count_mode: CountMode::Steps,
         colon_enabled: true,
+        usage: "gap-down [count]",
         summary: "Move gap down the base ladder by count steps",
     },
     VerbSpec {
@@ -102,6 +111,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
+        usage: "play-toggle",
         summary: "Play or pause",
     },
     VerbSpec {
@@ -112,6 +122,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[Key::Char('v'), Key::Esc],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
+        usage: "visual-toggle",
         summary: "Enter or leave visual mode",
     },
     VerbSpec {
@@ -122,6 +133,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[Key::Char('d')],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
+        usage: "cut-selection",
         summary: "Cut the selected time range",
     },
     VerbSpec {
@@ -132,6 +144,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::RepeatTimes,
         colon_enabled: true,
+        usage: "undo [count]",
         summary: "Undo the last cut count times",
     },
     VerbSpec {
@@ -142,6 +155,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::RepeatTimes,
         colon_enabled: true,
+        usage: "redo [count]",
         summary: "Redo count cuts",
     },
     VerbSpec {
@@ -152,6 +166,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
+        usage: "search-prompt",
         summary: "Open the search prompt",
     },
     VerbSpec {
@@ -162,6 +177,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::RepeatMatches,
         colon_enabled: true,
+        usage: "search-next [count]",
         summary: "Move forward count search hits",
     },
     VerbSpec {
@@ -172,6 +188,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::RepeatMatches,
         colon_enabled: true,
+        usage: "search-prev [count]",
         summary: "Move backward count search hits",
     },
     VerbSpec {
@@ -182,7 +199,41 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
+        usage: "command-prompt",
         summary: "Open the command prompt",
+    },
+    VerbSpec {
+        id: VerbId::GotoStart,
+        name: "goto-start",
+        aliases: &[],
+        normal_keys: &[Key::Char('g')],
+        visual_keys: &[Key::Char('g')],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "goto-start",
+        summary: "Go to the beginning (gg)",
+    },
+    VerbSpec {
+        id: VerbId::GotoEnd,
+        name: "goto-end",
+        aliases: &[],
+        normal_keys: &[Key::Char('G')],
+        visual_keys: &[Key::Char('G')],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "goto-end",
+        summary: "Go to the end of the timeline",
+    },
+    VerbSpec {
+        id: VerbId::GotoPercent,
+        name: "goto-percent",
+        aliases: &[],
+        normal_keys: &[Key::Char('%')],
+        visual_keys: &[Key::Char('%')],
+        count_mode: CountMode::Percent,
+        colon_enabled: false,
+        usage: "goto-percent",
+        summary: "Jump to count percent of the timeline",
     },
     VerbSpec {
         id: VerbId::Write,
@@ -192,6 +243,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::Ignore,
         colon_enabled: true,
+        usage: "write",
         summary: "Save the current timeline",
     },
     VerbSpec {
@@ -202,6 +254,7 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::Ignore,
         colon_enabled: true,
+        usage: "quit",
         summary: "Quit without saving",
     },
     VerbSpec {
@@ -212,7 +265,19 @@ pub const VERBS: &[VerbSpec] = &[
         visual_keys: &[],
         count_mode: CountMode::Ignore,
         colon_enabled: true,
+        usage: "write-quit",
         summary: "Save and quit",
+    },
+    VerbSpec {
+        id: VerbId::Set,
+        name: "set",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "set [option [value]]",
+        summary: "Query or set a runtime option",
     },
 ];
 
@@ -307,6 +372,18 @@ mod tests {
             lookup_key(KeyContext::Visual, Key::Esc),
             Some(VerbId::VisualToggle)
         );
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('g')),
+            Some(VerbId::GotoStart)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('G')),
+            Some(VerbId::GotoEnd)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('%')),
+            Some(VerbId::GotoPercent)
+        );
 
         assert_eq!(lookup_colon("w").unwrap().id, VerbId::Write);
         assert_eq!(lookup_colon("write").unwrap().id, VerbId::Write);
@@ -332,9 +409,13 @@ mod tests {
             (VerbId::SearchNext, CountMode::RepeatMatches),
             (VerbId::SearchPrev, CountMode::RepeatMatches),
             (VerbId::CommandPrompt, CountMode::Ignore),
+            (VerbId::GotoStart, CountMode::Ignore),
+            (VerbId::GotoEnd, CountMode::Ignore),
+            (VerbId::GotoPercent, CountMode::Percent),
             (VerbId::Write, CountMode::Ignore),
             (VerbId::Quit, CountMode::Ignore),
             (VerbId::WriteQuit, CountMode::Ignore),
+            (VerbId::Set, CountMode::Ignore),
         ];
         for (id, mode) in expected {
             assert_eq!(spec(id).count_mode, mode);

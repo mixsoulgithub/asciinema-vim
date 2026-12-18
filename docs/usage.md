@@ -47,7 +47,11 @@ The gap is a fixed six-step ladder:
 | 4 | 3600000ms | `1h` |
 | 5 | 86400000ms | `1d` |
 
-`j` moves one step down and `k` moves one step up; at index 0 or 5 further steps are no-ops, and opposite steps within the ladder are strictly reversible. `h`/`l` jump by the current gap (multiplied by count) and clamp to `[0, total_ms]`. Seeking while playing re-anchors at the new position and continues at 1x; changing the gap while playing does not change the current position, playback anchor, or speed.
+`j` moves one step down and `k` moves one step up; at index 0 or 5 further steps are no-ops, and opposite steps within the ladder are strictly reversible. `h`/`l` seek using smart seek when `smart_seek` is enabled (the default): if the target range `(cur, target]` contains a visible change point, they stop at the ordinary target `clamp(cur +/- count * gap_ms)`; otherwise they skip the idle range and snap to 1ms before the next change point (or to `total_ms` if no later change exists). Backward seek snaps to 1ms before the latest change point at or before the target, or to `0` if no earlier change exists. A change point exactly at the forward target counts as in-range; backward at target snaps to `target - margin`. The default margin is `1ms` (`smart_seek_margin = 0.001s`). `:set smart_seek off` restores strict `clamp(cur +/- count * gap_ms)` stepping and skips building the change-point index.
+
+Seeking while playing re-anchors at the new position and continues at 1x; changing the gap while playing does not change the current position, playback anchor, or speed. Counts, Visual mode endpoint movement, and `:seek-forward` / `:seek-back` all use the same seek action.
+
+`G` seeks to the end of the recording, `gg` seeks to `0`, and `[count]%` seeks to `count` percent of `total_ms` (clamped to 0..100%). Without a count, `%` uses the default count 1. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
 ## Count prefix
 
@@ -102,7 +106,42 @@ Press `:` from normal mode. The command line accepts ASCII visible characters on
 | `:write` | `:w` | Save the current timeline atomically |
 | `:quit` | `:q` | Quit without saving |
 | `:write-quit` | `:wq` | Save and exit |
+| `:set [option [value]]` | | Query or set a runtime option |
 
-Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:next 3` equals `3n`, `:undo 2` equals `2u`.
+Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:next 3` equals `3n`, `:undo 2` equals `2u`. `:set smart_seek off` disables smart seek for the session; `:set smart_seek`, `:set smart_seek_margin 0.05s`, and `:set` (query all) are also supported. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
 
-Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `cut-selection`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures show `E: <message>` and keep the editor open.
+Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `cut-selection`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
+
+Config file discovery and CLI options are documented in [config.md](config.md).
+
+## Command-line completion with hint popup
+
+`:` command and `/` search share one prompt line editor: character insertion (Command accepts ASCII visible characters; Search accepts Unicode), `Backspace`, `Esc` cancel, `Enter` submit, and horizontal scrolling that keeps the tail of long input visible. Search does not perform command completion; `Tab` and `Shift-Tab` are ignored there.
+
+In Command mode (`:`):
+
+- `Tab` computes completion candidates dynamically from the verb registry and option registry; `Shift-Tab` cycles in reverse.
+- First token candidates are all `colon_enabled` verb canonical names and aliases in registry order (canonical name followed immediately by its aliases), plus `set`. Matching is case-sensitive by the current token prefix.
+- After `set `, the second token lists option names (`smart_seek`, `smart_seek_margin`). After `set smart_seek `, the candidates are canonical boolean values `on` and `off` (`true`/`false` are accepted at execution but not shown as candidates). After `set smart_seek_margin ` there are no fixed value candidates; the hint popup shows the duration syntax and current value.
+- After verbs taking `[count]`, there are no fixed argument candidates; the popup shows usage and summary, for example `seek-forward [count]  Seek forward by count gaps`.
+
+Tab behavior:
+
+- With no candidates (and no matched verb/option hint), the buffer is unchanged and the popup stays closed.
+- With one candidate, the current token is replaced by that candidate; command names and option names append one trailing space, boolean values do not.
+- With multiple candidates, the first Tab completes the current token to the longest common prefix and opens the popup highlighting the first candidate. The next Tab applies the selected candidate and advances; further Tabs cycle candidates, replacing the current token (including the auto-appended space) instead of appending more spaces. `Shift-Tab` moves backward.
+- After completing an option name, the next Tab transitions to that option's value context (`on`/`off`, duration hint, etc.).
+- Typing a character or pressing `Backspace` refreshes candidates while the popup is open, preserving the selected candidate by value when it still matches; if nothing matches and there is no command/option hint, the popup closes.
+- `Enter` always executes the current buffer text (including text filled by Tab); `Esc` cancels the whole command line. Successful, failed, or cancelled commands all close the popup.
+
+The hint popup floats over the recording area immediately above the bottom input line, never obscuring the input line. It lists candidate rows (`name` plus summary/usage/current value) with the selected row highlighted and a detail line for the selected candidate or command/option hint. Width is capped by host width with right truncation; height is capped by available rows and 8 lines, scrolling around the selected candidate. On tiny terminals where no line fits, the popup is hidden without affecting input. Closing the popup restores the underlying frame through normal grid diff redraw.
+
+Examples:
+
+```text
+:set smart_seek off
+:set smart_seek_margin 0.05s
+:seek-forward 5
+```
+
+Typing `:set` then `Tab` completes `set `; the next `Tab` shows `smart_seek` and `smart_seek_margin`; completing `smart_seek ` shows `on` and `off` candidates.

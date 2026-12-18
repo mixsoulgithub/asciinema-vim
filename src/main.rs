@@ -1,6 +1,10 @@
 mod app;
 mod cast;
+mod changes;
+mod complete;
+mod config;
 mod cut;
+mod prompt;
 mod render;
 mod replay;
 mod search;
@@ -67,35 +71,48 @@ fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
         KeyCode::Enter => KeyCodeLike::Enter,
         KeyCode::Esc => KeyCodeLike::Esc,
         KeyCode::Backspace => KeyCodeLike::Backspace,
+        KeyCode::Tab => KeyCodeLike::Tab,
+        KeyCode::BackTab => KeyCodeLike::BackTab,
         _ => KeyCodeLike::Other,
     }
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() == 2 {
-        match args[1].as_str() {
-            "--version" | "-V" => {
-                println!("asciinema-vim {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                println!("usage: asciinema-vim <file.cast>");
-                return Ok(());
-            }
-            _ => {}
-        }
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = config::parse_cli(&raw_args)?;
+    if cli.help {
+        println!(
+            "usage: asciinema-vim [flags] <file.cast>\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
+        );
+        return Ok(());
     }
-    if args.len() != 2 {
-        return Err(format!("usage: {} <file.cast>", args[0]));
+    if cli.version {
+        println!("asciinema-vim {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
-    let path = PathBuf::from(&args[1]);
+    if cli.print_config {
+        print!("{}", config::DEFAULT_CONFIG_TEXT);
+        return Ok(());
+    }
+    if let Some(init_path) = cli.init_config {
+        let path = config::write_init_config(init_path.as_deref(), cli.force)?;
+        println!("{}", path.display());
+        return Ok(());
+    }
+
+    let path = cli.file.ok_or_else(|| {
+        format!(
+            "usage: {} [flags] <file.cast>",
+            std::env::args().next().unwrap_or_default()
+        )
+    })?;
+    let prefs = config::load_config(cli.config.as_deref(), cli.no_config)?;
     let mut cast = Cast::load(&path)?;
 
     install_panic_hook();
     let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup failed: {}", e))?;
 
-    let mut app = App::new(&cast);
+    let mut app = App::with_config(&cast, prefs);
     let mut renderer = Renderer::new();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -162,6 +179,14 @@ fn draw<W: Write>(
     let search_info = app.search_indicator();
     let visual = app.visual_range();
     let message = app.message.as_deref();
+    let status = app.status_message.as_deref();
+    let popup_lines = if app.mode == app::Mode::Command {
+        app.completion.as_ref().map(|state| {
+            state.popup_lines((host_rows as usize).saturating_sub(1).min(8))
+        })
+    } else {
+        None
+    };
     renderer.render(
         out,
         &app.replay.vt,
@@ -177,6 +202,8 @@ fn draw<W: Write>(
         app.pending_count,
         visual,
         message,
+        status,
+        popup_lines.as_deref(),
     )?;
     out.flush()
 }

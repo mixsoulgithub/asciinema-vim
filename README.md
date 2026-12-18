@@ -23,6 +23,8 @@ Press `Space` to play or pause, `h`/`l` to seek, `v` to select a range, `d` to c
 - [Format](docs/format.md)
 - [Examples](docs/examples.md)
 - [Limits](docs/limits.md)
+- [Config](docs/config.md)
+- [Verbs](docs/verbs.md)
 - [Release guide](RELEASING.md)
 
 ## License

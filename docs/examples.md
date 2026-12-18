@@ -19,8 +19,9 @@ Try these actions:
 4. `3j` to move the gap down three ladder steps; `2k` moves it back up two steps.
 5. `v`, `l`, `l`, `d` to cut the range from `2.000s` to `4.000s`; `2u` undoes two cuts and `2` followed by `Ctrl+R` redoes them.
 6. `/needle` then `2n` to jump two cached search hits forward.
-7. `:seek-forward 5` equals `5l`; `:gap-down 2` equals `2j`; `:next 2` equals `2n`; `:undo 2` equals `2u`.
-8. `:w` to save the edited recording, or `:q` to exit without saving.
+7. `G` to jump to the end, `gg` to jump to the beginning, and `50%` to jump to 50% of the total duration.
+8. `:seek-forward 5` equals `5l`; `:gap-down 2` equals `2j`; `:next 2` equals `2n`; `:undo 2` equals `2u`.
+9. `:w` to save the edited recording, or `:q` to exit without saving.
 
 ## Create a small test cast
 

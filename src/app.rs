@@ -1,5 +1,9 @@
 use crate::cast::{Cast, Event};
+use crate::changes;
+use crate::complete::{self, CompletionState};
+use crate::config::{self, Config};
 use crate::cut;
+use crate::prompt::{Prompt, PromptEdit, PromptKey};
 use crate::replay::Replay;
 use crate::search;
 use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
@@ -34,11 +38,13 @@ struct SearchState {
 
 pub struct App {
     pub mode: Mode,
-    pub command: String,
-    pub search_input: String,
+    pub command: Prompt,
+    pub search_input: Prompt,
+    pub completion: Option<CompletionState>,
     pub last_pattern: Option<String>,
     search_state: Option<SearchState>,
     pub pending_count: u32,
+    pending_g: bool,
     pub playing: bool,
     pub current_ms: i64,
     pub total_ms: i64,
@@ -54,18 +60,28 @@ pub struct App {
     pub redo_stack: Vec<UndoState>,
     // 底栏临时消息,下一次按键后清除
     pub message: Option<String>,
+    pub status_message: Option<String>,
+    pub prefs: Config,
+    change_times_cache: Option<Vec<i64>>,
     pub exit: bool,
 }
 
 impl App {
+    #[allow(dead_code)]
     pub fn new(cast: &Cast) -> App {
+        App::with_config(cast, Config::default())
+    }
+
+    pub fn with_config(cast: &Cast, prefs: Config) -> App {
         App {
             mode: Mode::Normal,
-            command: String::new(),
-            search_input: String::new(),
+            command: Prompt::new(':'),
+            search_input: Prompt::new('/'),
+            completion: None,
             last_pattern: None,
             search_state: None,
             pending_count: 0,
+            pending_g: false,
             playing: false,
             current_ms: 0,
             total_ms: cast.total_ms(),
@@ -78,6 +94,9 @@ impl App {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             message: None,
+            status_message: None,
+            prefs,
+            change_times_cache: None,
             exit: false,
         }
     }
@@ -117,6 +136,7 @@ impl App {
         self.current_ms = s.min(self.total_ms);
         self.mode = Mode::Normal;
         self.search_state = None;
+        self.change_times_cache = None;
         self.replay.reset(&cast.header);
         self.replay
             .seek(&cast.events, &cast.header, self.current_ms)?;
@@ -133,6 +153,7 @@ impl App {
         self.total_ms = cast.total_ms();
         self.current_ms = self.current_ms.min(self.total_ms);
         self.search_state = None;
+        self.change_times_cache = None;
         self.replay.reset(&cast.header);
         self.replay
             .seek(&cast.events, &cast.header, self.current_ms)?;
@@ -241,6 +262,7 @@ impl App {
     ) -> Result<Action, String> {
         // 下一次按键后恢复普通底栏
         self.message = None;
+        self.status_message = None;
         if code == KeyCodeLike::CtrlC {
             self.exit = true;
             return Ok(Action::Quit);
@@ -259,6 +281,21 @@ impl App {
         code: KeyCodeLike,
         now: Instant,
     ) -> Result<Action, String> {
+        // g 为双键前缀:gg 才触发 goto-start
+        if self.pending_g {
+            self.pending_g = false;
+            self.pending_count = 0;
+            if code == KeyCodeLike::Char('g') {
+                return self.execute_verb(cast, VerbId::GotoStart, 1, now);
+            }
+            return Ok(Action::Continue);
+        }
+        if code == KeyCodeLike::Char('g') {
+            self.pending_g = true;
+            self.pending_count = 0;
+            return Ok(Action::Continue);
+        }
+
         if let KeyCodeLike::Char(c) = code {
             if c.is_ascii_digit() {
                 let digit = (c as u8 - b'0') as u32;
@@ -299,6 +336,74 @@ impl App {
         self.execute_verb(cast, id, count, now)
     }
 
+    fn goto_target(&mut self, cast: &Cast, target: i64, now: Instant) -> Result<(), String> {
+        let target = target.clamp(0, self.total_ms);
+        if self.mode == Mode::Visual {
+            self.cursor_ms = target;
+        }
+        self.seek_to(cast, target, now)
+    }
+
+    pub fn change_times(&mut self, cast: &Cast) -> Result<&[i64], String> {
+        if self.change_times_cache.is_none() {
+            self.change_times_cache = Some(changes::compute_change_times(
+                &cast.events,
+                &cast.header,
+            )?);
+        }
+        Ok(self.change_times_cache.as_deref().unwrap())
+    }
+
+    fn smart_seek_target(
+        &mut self,
+        cast: &Cast,
+        forward: bool,
+        cur: i64,
+        delta: i64,
+    ) -> Result<i64, String> {
+        let total = self.total_ms;
+        let target = if forward {
+            cur.saturating_add(delta).clamp(0, total)
+        } else {
+            cur.saturating_sub(delta).clamp(0, total)
+        };
+        if !self.prefs.smart_seek {
+            return Ok(target);
+        }
+        let margin = self.prefs.smart_seek_margin_ms;
+        let changes = self.change_times(cast)?;
+
+        if forward {
+            if changes.iter().any(|&t| t > cur && t <= target) {
+                return Ok(target);
+            }
+            if let Some(&t) = changes.iter().find(|&&t| t > target) {
+                let snap = (t - margin).max(0);
+                if snap > cur {
+                    Ok(snap)
+                } else {
+                    Ok(target)
+                }
+            } else {
+                Ok(total)
+            }
+        } else {
+            if changes.iter().any(|&t| t > target && t <= cur) {
+                return Ok(target);
+            }
+            if let Some(&t) = changes.iter().rev().find(|&&t| t <= target) {
+                let snap = (t - margin).max(0);
+                if snap < cur {
+                    Ok(snap)
+                } else {
+                    Ok(target)
+                }
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
     fn execute_verb(
         &mut self,
         cast: &mut Cast,
@@ -312,37 +417,29 @@ impl App {
         match id {
             VerbId::SeekForward => {
                 let delta = self.gap_ms().saturating_mul(count as i64);
-                if self.mode == Mode::Visual {
-                    let target = self
-                        .cursor_ms
-                        .saturating_add(delta)
-                        .clamp(0, self.total_ms);
-                    self.cursor_ms = target;
-                    self.seek_to(cast, target, now)?;
+                let cur = if self.mode == Mode::Visual {
+                    self.cursor_ms
                 } else {
-                    let target = self
-                        .current_ms
-                        .saturating_add(delta)
-                        .clamp(0, self.total_ms);
-                    self.seek_to(cast, target, now)?;
+                    self.current_ms
+                };
+                let target = self.smart_seek_target(cast, true, cur, delta)?;
+                if self.mode == Mode::Visual {
+                    self.cursor_ms = target;
                 }
+                self.seek_to(cast, target, now)?;
             }
             VerbId::SeekBack => {
                 let delta = self.gap_ms().saturating_mul(count as i64);
-                if self.mode == Mode::Visual {
-                    let target = self
-                        .cursor_ms
-                        .saturating_sub(delta)
-                        .clamp(0, self.total_ms);
-                    self.cursor_ms = target;
-                    self.seek_to(cast, target, now)?;
+                let cur = if self.mode == Mode::Visual {
+                    self.cursor_ms
                 } else {
-                    let target = self
-                        .current_ms
-                        .saturating_sub(delta)
-                        .clamp(0, self.total_ms);
-                    self.seek_to(cast, target, now)?;
+                    self.current_ms
+                };
+                let target = self.smart_seek_target(cast, false, cur, delta)?;
+                if self.mode == Mode::Visual {
+                    self.cursor_ms = target;
                 }
+                self.seek_to(cast, target, now)?;
             }
             VerbId::GapUp => self.adjust_gap(true, count),
             VerbId::GapDown => self.adjust_gap(false, count),
@@ -392,7 +489,19 @@ impl App {
             }
             VerbId::CommandPrompt => {
                 self.command.clear();
+                self.completion = None;
                 self.mode = Mode::Command;
+            }
+            VerbId::GotoStart => {
+                self.goto_target(cast, 0, now)?;
+            }
+            VerbId::GotoEnd => {
+                self.goto_target(cast, self.total_ms, now)?;
+            }
+            VerbId::GotoPercent => {
+                let percent = (count as i64).clamp(0, 100) as i128;
+                let target = ((self.total_ms as i128) * percent / 100) as i64;
+                self.goto_target(cast, target, now)?;
             }
             VerbId::Write => {
                 if let Err(e) = cast.save() {
@@ -410,6 +519,7 @@ impl App {
                 }
                 Err(e) => self.message = Some(e),
             },
+            VerbId::Set => {}
         }
         Ok(Action::Continue)
     }
@@ -503,29 +613,75 @@ impl App {
         self.anchor_instant = None;
     }
 
-    fn handle_search_key(&mut self, cast: &Cast, code: KeyCodeLike) -> Result<Action, String> {
-        match code {
-            KeyCodeLike::Enter => {
-                let pattern = std::mem::take(&mut self.search_input);
-                self.mode = Mode::Normal;
-                if pattern.is_empty() {
-                    return Ok(Action::Continue);
-                }
-                self.execute_search(cast, &pattern)?;
+    fn execute_set(&mut self, args: &[&str]) {
+        match args.len() {
+            0 => {
+                self.status_message = Some(config::format_all_options(&self.prefs));
             }
-            KeyCodeLike::Esc => {
+            1 => match config::format_option(&self.prefs, args[0]) {
+                Some(text) => self.status_message = Some(text),
+                None => self.message = Some(format!("unknown option {:?}", args[0])),
+            },
+            2 => match config::set_option(&mut self.prefs, args[0], args[1]) {
+                Ok(()) => {
+                    self.status_message = config::format_option(&self.prefs, args[0]);
+                }
+                Err(err) => self.message = Some(err),
+            },
+            _ => self.message = Some("invalid arguments".to_string()),
+        }
+    }
+
+    fn refresh_completion_after_edit(&mut self) {
+        if let Some(state) = self.completion.as_mut() {
+            state.refresh(self.command.as_str(), &self.prefs);
+            if !state.popup_visible() {
+                self.completion = None;
+            }
+        }
+    }
+
+    fn handle_command_tab(&mut self, reverse: bool) {
+        if let Some(mut state) = self.completion.take() {
+            if state.should_transition() {
+                // 完成命令/选项名后,下一次 Tab 进入新的参数上下文
+            } else {
+                state.cycle_and_apply(&mut self.command.buffer, reverse);
+                self.completion = Some(state);
+                return;
+            }
+        }
+
+        let completion = complete::complete_command(self.command.as_str(), &self.prefs);
+        if completion.candidates.is_empty() && completion.hint.is_none() {
+            return;
+        }
+        let mut state = CompletionState::new(completion);
+        match state.completion.candidates.len() {
+            0 => {}
+            1 => state.apply_selected(&mut self.command.buffer),
+            _ => state.apply_lcp(&mut self.command.buffer),
+        }
+        self.completion = Some(state);
+    }
+
+    fn handle_search_key(&mut self, cast: &Cast, code: KeyCodeLike) -> Result<Action, String> {
+        match self
+            .search_input
+            .handle_key(prompt_key(code), false)
+        {
+            PromptEdit::Submit => {
+                let pattern = self.search_input.take();
+                self.mode = Mode::Normal;
+                if !pattern.is_empty() {
+                    self.execute_search(cast, &pattern)?;
+                }
+            }
+            PromptEdit::Cancel => {
                 self.search_input.clear();
                 self.mode = Mode::Normal;
             }
-            KeyCodeLike::Backspace => {
-                self.search_input.pop();
-            }
-            KeyCodeLike::Char(c) => {
-                if !c.is_control() {
-                    self.search_input.push(c);
-                }
-            }
-            _ => {}
+            PromptEdit::Edited | PromptEdit::Ignored => {}
         }
         Ok(Action::Continue)
     }
@@ -537,9 +693,27 @@ impl App {
         now: Instant,
     ) -> Result<Action, String> {
         match code {
-            KeyCodeLike::Enter => {
-                let line = self.command.trim().to_string();
+            KeyCodeLike::Tab => {
+                self.handle_command_tab(false);
+                return Ok(Action::Continue);
+            }
+            KeyCodeLike::BackTab => {
+                self.handle_command_tab(true);
+                return Ok(Action::Continue);
+            }
+            _ => {}
+        }
+
+        match self.command.handle_key(prompt_key(code), true) {
+            PromptEdit::Edited => self.refresh_completion_after_edit(),
+            PromptEdit::Cancel => {
                 self.command.clear();
+                self.completion = None;
+                self.mode = Mode::Normal;
+            }
+            PromptEdit::Submit => {
+                let line = self.command.take().trim().to_string();
+                self.completion = None;
                 self.mode = Mode::Normal;
                 let mut parts = line.split_whitespace();
                 let name = parts.next().unwrap_or("");
@@ -548,6 +722,10 @@ impl App {
                     return Ok(Action::Continue);
                 };
                 let args: Vec<&str> = parts.collect();
+                if spec.id == VerbId::Set {
+                    self.execute_set(&args);
+                    return Ok(Action::Continue);
+                }
                 let count = match parse_command_count(spec.count_mode, &args) {
                     Ok(count) => count,
                     Err(()) => {
@@ -557,20 +735,7 @@ impl App {
                 };
                 return self.execute_verb(cast, spec.id, count, now);
             }
-            KeyCodeLike::Esc => {
-                self.command.clear();
-                self.mode = Mode::Normal;
-            }
-            KeyCodeLike::Backspace => {
-                self.command.pop();
-            }
-            KeyCodeLike::Char(c) => {
-                // 命令行只接受 ASCII 可见字符
-                if c.is_ascii_graphic() || c == ' ' {
-                    self.command.push(c);
-                }
-            }
-            _ => {}
+            PromptEdit::Ignored => {}
         }
         Ok(Action::Continue)
     }
@@ -583,6 +748,18 @@ impl App {
         } else {
             None
         }
+    }
+}
+
+fn prompt_key(code: KeyCodeLike) -> PromptKey {
+    match code {
+        KeyCodeLike::Char(c) => PromptKey::Char(c),
+        KeyCodeLike::Enter => PromptKey::Enter,
+        KeyCodeLike::Esc => PromptKey::Esc,
+        KeyCodeLike::Backspace => PromptKey::Backspace,
+        KeyCodeLike::Tab => PromptKey::Tab,
+        KeyCodeLike::BackTab => PromptKey::BackTab,
+        _ => PromptKey::Other,
     }
 }
 
@@ -631,6 +808,8 @@ pub enum KeyCodeLike {
     Enter,
     Esc,
     Backspace,
+    Tab,
+    BackTab,
     Other,
 }
 
@@ -647,6 +826,16 @@ mod tests {
 
     fn press(app: &mut App, cast: &mut Cast, like: KeyCodeLike) -> Action {
         app.handle_key(cast, like, Instant::now()).unwrap()
+    }
+
+    fn no_smart_app(cast: &Cast) -> App {
+        App::with_config(
+            cast,
+            Config {
+                smart_seek: false,
+                smart_seek_margin_ms: 1,
+            },
+        )
     }
 
     #[test]
@@ -684,7 +873,7 @@ mod tests {
     #[test]
     fn h_l_seek_and_clamp() {
         let mut cast = sample_cast();
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         assert_eq!(app.total_ms, 5000);
         assert_eq!(app.current_ms, 0);
 
@@ -769,7 +958,7 @@ mod tests {
     #[test]
     fn visual_select_and_exit() {
         let mut cast = sample_cast();
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 1000);
 
@@ -1481,7 +1670,7 @@ mod tests {
     #[test]
     fn count_seek_and_gap_semantics() {
         let mut cast = long_cast(10_000_000);
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         assert_eq!(app.gap_ms(), 1000);
 
         // 5l = 5s, 3h = 3s
@@ -1493,25 +1682,24 @@ mod tests {
         assert_eq!(app.current_ms, 2000);
 
         // gap=1m 时 5l = 5m
-        app.gap_index = 3;
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         app.gap_index = 3;
         press(&mut app, &mut cast, KeyCodeLike::Char('5'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 300_000);
 
         // gap count 越界 clamp
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('3'));
         press(&mut app, &mut cast, KeyCodeLike::Char('j'));
         assert_eq!(app.gap_index, 0);
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('2'));
         press(&mut app, &mut cast, KeyCodeLike::Char('k'));
         assert_eq!(app.gap_index, 4);
 
         // 非越界 Nj + Nk 回到原 index
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         app.gap_index = 4;
         press(&mut app, &mut cast, KeyCodeLike::Char('2'));
         press(&mut app, &mut cast, KeyCodeLike::Char('j'));
@@ -1521,7 +1709,7 @@ mod tests {
         assert_eq!(app.gap_index, 4);
 
         // 大 count 乘法饱和并 clamp
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         app.gap_index = 5;
         app.current_ms = 0;
         press(&mut app, &mut cast, KeyCodeLike::Char('9'));
@@ -1533,7 +1721,7 @@ mod tests {
     #[test]
     fn visual_count_moves_selection_and_cut_ignores_count() {
         let mut cast = long_cast(10_000_000);
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('3'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
@@ -1665,23 +1853,23 @@ mod tests {
     #[test]
     fn command_names_aliases_and_invalid_arguments() {
         let mut cast = long_cast(10_000_000);
-        let mut key_app = App::new(&cast);
+        let mut key_app = no_smart_app(&cast);
         press(&mut key_app, &mut cast, KeyCodeLike::Char('5'));
         press(&mut key_app, &mut cast, KeyCodeLike::Char('l'));
 
-        let mut cmd_app = App::new(&cast);
+        let mut cmd_app = no_smart_app(&cast);
         run_command(&mut cmd_app, &mut cast, "seek-forward 5");
         assert_eq!(cmd_app.current_ms, key_app.current_ms);
         assert!(cmd_app.message.is_none());
 
         run_command(&mut cmd_app, &mut cast, "gap-down 2");
-        let mut key_app2 = App::new(&cast);
+        let mut key_app2 = no_smart_app(&cast);
         press(&mut key_app2, &mut cast, KeyCodeLike::Char('2'));
         press(&mut key_app2, &mut cast, KeyCodeLike::Char('j'));
         assert_eq!(cmd_app.gap_index, key_app2.gap_index);
 
         // 默认 count=1 与非法参数
-        let mut app = App::new(&cast);
+        let mut app = no_smart_app(&cast);
         run_command(&mut app, &mut cast, "seek-forward");
         assert_eq!(app.current_ms, 1000);
         for invalid in [
@@ -1768,6 +1956,503 @@ mod tests {
         run_command(&mut cmd_app, &mut cast, "undo 2");
         assert_eq!(cast.events, key_cast.events);
         assert_eq!(cmd_app.total_ms, key_app.total_ms);
+    }
+
+    #[test]
+    fn goto_end_start_and_percent() {
+        let mut cast = long_cast(10_000_000);
+        let mut app = no_smart_app(&cast);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        assert_eq!(app.current_ms, 10_000_000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        assert_eq!(app.current_ms, 10_000_000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        assert_eq!(app.current_ms, 0);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.current_ms, 5_000_000);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.current_ms, 2_500_000);
+
+        // 超过 100% clamp 到末尾
+        press(&mut app, &mut cast, KeyCodeLike::Char('1'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.current_ms, 10_000_000);
+
+        // 无 count 时按默认 1%
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.current_ms, 100_000);
+
+        // count 对 gg/G 忽略
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        assert_eq!(app.current_ms, 0);
+
+        // g 后非 g 键取消前缀并清零 count
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 2000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        assert!(app.pending_g);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert!(!app.pending_g);
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.current_ms, 2000);
+
+        // g 前缀在 Esc 下只取消,不退出 visual
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Visual);
+        assert!(!app.pending_g);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn goto_moves_visual_cursor_keeping_anchor() {
+        let mut cast = long_cast(10_000_000);
+        let mut app = no_smart_app(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        assert_eq!(app.visual_range(), Some((1000, 1000, 1000)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.current_ms, 10_000_000);
+        assert_eq!(app.cursor_ms, 10_000_000);
+        assert_eq!(app.visual_anchor_ms, 1000);
+        assert_eq!(app.visual_range(), Some((1000, 10_000_000, 10_000_000)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.cursor_ms, 5_000_000);
+        assert_eq!(app.visual_range(), Some((1000, 5_000_000, 5_000_000)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('g'));
+        assert_eq!(app.current_ms, 0);
+        assert_eq!(app.cursor_ms, 0);
+        assert_eq!(app.visual_range(), Some((0, 1000, 0)));
+    }
+
+    fn idle_cast() -> Cast {
+        let text = concat!(
+            "{\"version\":3,\"term\":{\"cols\":20,\"rows\":4}}\n",
+            "[0, \"o\", \"A\"]\n",
+            "[1.0, \"o\", \"B\"]\n",
+            "[1.0, \"i\", \"x\"]\n",
+            "[1.0, \"m\", \"mark\"]\n",
+            "[1.0, \"o\", \"C\"]\n",
+            "[2.0, \"x\", \"0\"]\n",
+            "[4.0, \"m\", \"end\"]\n",
+        );
+        Cast::parse(Path::new("idle.cast"), text).unwrap()
+    }
+
+    #[test]
+    fn smart_seek_uses_change_points_and_margin() {
+        let mut cast = idle_cast();
+        assert_eq!(cast.total_ms(), 10_000);
+        let mut app = App::new(&cast);
+        assert_eq!(
+            app.change_times(&cast).unwrap(),
+            &[0, 1000, 4000]
+        );
+
+        // 0 -> 1000:变化点恰在 target,按普通目标
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 1000);
+        // 1000 -> 2000 无变化,停到下一变化点 4000 前 1ms
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 3999);
+        // 3999 -> 4999 区间含 4000,普通目标
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 4999);
+
+        // 向后:区间含变化点,普通目标
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 3999);
+        // 3999 -> 2999 无变化,停到 1000 前 1ms
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 999);
+        // 开头无变化点范围落到 0
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 0);
+
+        // 变化点恰在 target 的向后差异:5000 -> target4000,停 3999
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('0'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.current_ms, 5000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 3999);
+
+        // 向后无更早变化点跳到 0(开头空闲)
+        let text = "{\"version\":3,\"term\":{\"cols\":20,\"rows\":4}}\n[1.0, \"o\", \"A\"]\n[4.0, \"o\", \"B\"]\n";
+        let mut start_idle = Cast::parse(Path::new("s.cast"), text).unwrap();
+        let mut app = App::new(&start_idle);
+        app.current_ms = 900;
+        app.replay
+            .seek(&start_idle.events, &start_idle.header, 900)
+            .unwrap();
+        press(&mut app, &mut start_idle, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 0);
+
+        // 末尾无变化点跳到 total
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('7'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('%'));
+        assert_eq!(app.current_ms, 7500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 10_000);
+    }
+
+    #[test]
+    fn smart_seek_count_visual_command_and_playing() {
+        use std::time::Duration;
+        let mut cast = idle_cast();
+
+        // count 作用于整次移动
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 5000);
+
+        // 命令行等价
+        let mut cmd_app = App::new(&cast);
+        run_command(&mut cmd_app, &mut cast, "seek-forward 5");
+        assert_eq!(cmd_app.current_ms, app.current_ms);
+        run_command(&mut cmd_app, &mut cast, "seek-back 5");
+        assert_eq!(cmd_app.current_ms, 0);
+
+        // Visual 选区端点
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.visual_range(), Some((0, 1000, 1000)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.visual_range(), Some((0, 3999, 3999)));
+
+        // 播放中跳转重新锚定并继续 1x
+        let mut app = App::new(&cast);
+        let t0 = Instant::now();
+        app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        app.tick(&cast, t0 + Duration::from_millis(1000))
+            .unwrap();
+        assert_eq!(app.current_ms, 1000);
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char('l'),
+            t0 + Duration::from_millis(1000),
+        )
+        .unwrap();
+        assert!(app.playing);
+        assert_eq!(app.current_ms, 3999);
+        assert_eq!(app.play_anchor_ms, 3999);
+
+        // smart_seek=false 恢复严格 gap 步进且不构建变化点
+        let mut cast = idle_cast();
+        let mut app = no_smart_app(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 1000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 2000);
+        assert!(app.change_times_cache.is_none());
+    }
+
+    #[test]
+    fn smart_seek_margin_larger_than_gap_still_moves_forward() {
+        let mut cast = idle_cast();
+        let mut app = App::new(&cast);
+        // gap=0.1s, margin=5s -> 下一变化点 4000-5000 夹到 0,不大于 cur
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(app.gap_ms(), 100);
+        run_command(&mut app, &mut cast, "set smart_seek_margin 5s");
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 100);
+    }
+
+    #[test]
+    fn smart_seek_margin_change_and_invalidation() {
+        let mut cast = idle_cast();
+        let mut app = App::new(&cast);
+        run_command(&mut app, &mut cast, "set smart_seek_margin 0.05s");
+        assert_eq!(app.prefs.smart_seek_margin_ms, 50);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 1000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 3950);
+
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        assert!(!app.change_times(&cast).unwrap().is_empty());
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert!(app.change_times_cache.is_none());
+        let expected = crate::changes::compute_change_times(&cast.events, &cast.header).unwrap();
+        assert_eq!(app.change_times(&cast).unwrap(), expected.as_slice());
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert!(app.change_times_cache.is_none());
+        assert_eq!(
+            app.change_times(&cast).unwrap(),
+            &[0, 500, 1000, 1500, 2000]
+        );
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert!(app.change_times_cache.is_none());
+    }
+
+    #[test]
+    fn set_command_queries_updates_and_errors() {
+        let mut cast = sample_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        assert!(app.prefs.smart_seek);
+        assert_eq!(app.prefs.smart_seek_margin_ms, 1);
+
+        run_command(&mut app, &mut cast, "set");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("smart_seek = on    smart_seek_margin = 0.001s")
+        );
+        assert!(app.message.is_none());
+
+        // 下一次按键清除状态消息
+        press(&mut app, &mut cast, KeyCodeLike::Char('x'));
+        assert!(app.status_message.is_none());
+
+        run_command(&mut app, &mut cast, "set smart_seek off");
+        assert!(!app.prefs.smart_seek);
+        assert_eq!(app.status_message.as_deref(), Some("smart_seek = off"));
+        assert!(app.message.is_none());
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(app.current_ms, 0);
+        assert_eq!(cast.events, original_events);
+
+        // true/false 与 on/off 等价,查询显示规范值
+        run_command(&mut app, &mut cast, "set smart_seek false");
+        assert_eq!(app.status_message.as_deref(), Some("smart_seek = off"));
+        run_command(&mut app, &mut cast, "set smart_seek true");
+        assert_eq!(app.status_message.as_deref(), Some("smart_seek = on"));
+        run_command(&mut app, &mut cast, "set smart_seek");
+        assert_eq!(app.status_message.as_deref(), Some("smart_seek = on"));
+
+        run_command(&mut app, &mut cast, "set smart_seek_margin 50ms");
+        assert_eq!(app.prefs.smart_seek_margin_ms, 50);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("smart_seek_margin = 0.050s")
+        );
+        run_command(&mut app, &mut cast, "set");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("smart_seek = on    smart_seek_margin = 0.050s")
+        );
+
+        // 非法参数不改变当前值
+        let before = app.prefs.clone();
+        for (cmd, needle) in [
+            ("set smart_seek maybe", "smart_seek"),
+            ("set smart_seek_margin 0.0004s", "smart_seek_margin"),
+            ("set unknown_opt on", "unknown option"),
+            ("set smart_seek on extra", "invalid arguments"),
+        ] {
+            run_command(&mut app, &mut cast, cmd);
+            let msg = app.message.as_deref().unwrap_or("");
+            assert!(msg.contains(needle), "cmd {} message {}", cmd, msg);
+            assert!(app.status_message.is_none());
+            assert_eq!(app.prefs, before);
+        }
+        assert_eq!(app.current_ms, 0);
+        assert!(app.undo_stack.is_empty());
+
+        // 会话覆盖不写回 ini 文件
+        let path = temp_path("set_session.ini");
+        std::fs::write(&path, "[prefs]\nsmart_seek = false\n").unwrap();
+        let original_text = std::fs::read_to_string(&path).unwrap();
+        let prefs = config::load_config(Some(&path), false).unwrap();
+        let mut cast = sample_cast();
+        let mut app = App::with_config(&cast, prefs);
+        assert!(!app.prefs.smart_seek);
+        run_command(&mut app, &mut cast, "set smart_seek on");
+        assert!(app.prefs.smart_seek);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original_text);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn type_chars(app: &mut App, cast: &mut Cast, text: &str) {
+        for c in text.chars() {
+            press(app, cast, KeyCodeLike::Char(c));
+        }
+    }
+
+    #[test]
+    fn command_completion_lcp_cycle_and_set_flow() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        assert_eq!(app.mode, Mode::Command);
+        assert!(app.completion.is_none());
+
+        // 首次 Tab:多候选补最长公共前缀(空),打开列表选中第一项
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert!(app.command.is_empty());
+        let state = app.completion.as_ref().unwrap();
+        assert_eq!(state.selected, 0);
+        assert!(!state.selection_applied);
+        assert_eq!(
+            state.completion.candidates[0].value,
+            "seek-forward"
+        );
+
+        // 第二次 Tab 应用当前选中项并追加空格
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "seek-forward ");
+        // 再 Tab 循环到下一候选并改写当前 token
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "seek-back ");
+        // Shift-Tab 反向循环
+        press(&mut app, &mut cast, KeyCodeLike::BackTab);
+        assert_eq!(app.command, "seek-forward ");
+
+        // Esc 关闭 popup 并取消 command
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.completion.is_none());
+        assert!(app.command.is_empty());
+
+        // 完整命令名 + Tab 补空格,再 Tab 进入 option 候选
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, "set");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set ");
+        assert!(app.completion.as_ref().unwrap().should_transition());
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek");
+        assert_eq!(
+            app.completion
+                .as_ref()
+                .unwrap()
+                .completion
+                .candidates
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["smart_seek", "smart_seek_margin"]
+        );
+        // 应用 smart_seek + 空格,下一次 Tab 进入 on/off 候选
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek ");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek o");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek on");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek off");
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.completion.is_none());
+        assert!(!app.prefs.smart_seek);
+        assert_eq!(app.status_message.as_deref(), Some("smart_seek = off"));
+    }
+
+    #[test]
+    fn command_completion_duration_hint_and_unknown_close() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, "set smart_seek_margin");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek_margin ");
+        // 再 Tab 进入 duration 参数上下文:无固定候选但显示提示
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek_margin ");
+        let state = app.completion.as_ref().unwrap();
+        assert!(state.completion.candidates.is_empty());
+        assert!(state
+            .completion
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("duration"));
+        assert!(!state.popup_lines(8).is_empty());
+        // 继续 Tab 不改变 buffer
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "set smart_seek_margin ");
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        // 未知前缀 Tab 不打开 popup
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, "zzz");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "zzz");
+        assert!(app.completion.is_none());
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        // 输入/Backspace 后刷新候选,失去匹配后关闭 popup
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert!(app.completion.is_some());
+        type_chars(&mut app, &mut cast, "q");
+        assert_eq!(app.command, "q");
+        assert!(app.completion.is_some());
+        press(&mut app, &mut cast, KeyCodeLike::Backspace);
+        assert_eq!(app.command, "");
+        assert!(app.completion.is_some());
+        type_chars(&mut app, &mut cast, "zzz");
+        assert!(app.completion.is_none());
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+    }
+
+    #[test]
+    fn completed_alias_executes_and_search_tab_is_ignored() {
+        let mut cast = hits_cast(4);
+        let mut app = App::new(&cast);
+        type_pattern(&mut app, &mut cast, "needle");
+        assert_eq!(app.current_ms, 1000);
+
+        // 别名 next 通过 Tab 唯一补全并执行
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, "ne");
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert_eq!(app.command, "next ");
+        let candidate = app
+            .completion
+            .as_ref()
+            .unwrap()
+            .selected_candidate()
+            .unwrap();
+        assert_eq!(candidate.value, "next");
+        assert_eq!(candidate.canonical, "search-next");
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.current_ms, 2000);
+
+        // Search 模式 Tab/BackTab 不补全、不改变缓冲
+        press(&mut app, &mut cast, KeyCodeLike::Char('/'));
+        type_chars(&mut app, &mut cast, "\u{4e2d}");
+        let before = app.search_input.as_str().to_string();
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        press(&mut app, &mut cast, KeyCodeLike::BackTab);
+        assert_eq!(app.search_input, before.as_str());
+        assert!(app.completion.is_none());
+        assert_eq!(app.mode, Mode::Search);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
     }
 
     #[test]

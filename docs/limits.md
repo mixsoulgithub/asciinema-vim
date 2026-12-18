@@ -13,6 +13,9 @@
 - Search is literal, case-sensitive, and non-wrapping across the timeline; it does not support regular expressions, ignorecase/smartcase, or match highlighting. Patterns match logical lines across soft wraps but not across hard newlines.
 - Search runs synchronously and cannot be cancelled midway through a long scan. Visual mode does not bind search or history verbs.
 - Count prefixes saturate at `u32::MAX`; commands accept non-negative decimal counts with the same saturation.
+- Smart seek only skips ranges with no visible screen cell, pen, size, or cursor changes; mode-only sequences and `i`/`m`/`x` events are not change points. The change-point index is built lazily on the first smart seek and invalidated by cut/undo/redo.
+- Config discovery uses `--config`, `$ASCIINEMA_VIM_CONFIG`, then `$XDG_CONFIG_HOME/asciinema-vim/config.ini` or `~/.config/asciinema-vim/config.ini`; only `[prefs]` is supported and `:set` changes are session-only.
+- The command-line completion hint popup is limited to 8 lines and the available rows above the bottom prompt; content wider than the host terminal is truncated from the right, and the popup hides when no row fits. Search prompt has no completion or hint popup.
 - Cutting writes only to memory until `:w` or `:wq` is used.
 - The curl installer supports Linux x86_64 and macOS x86_64/arm64. Windows archives are available on the releases page.
 - There is no crates.io package; releases are distributed through the curl installer and GitHub Release archives.

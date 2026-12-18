@@ -1,3 +1,5 @@
+use crate::complete::PopupLine;
+use crate::prompt::format_prompt_line;
 use avt::{Color, Pen, Vt};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
@@ -69,6 +71,8 @@ impl Renderer {
         pending_count: u32,
         visual: Option<(i64, i64, i64)>,
         message: Option<&str>,
+        status: Option<&str>,
+        popup: Option<&[PopupLine]>,
     ) -> std::io::Result<()> {
         let (vt_cols, vt_rows) = vt.size();
         let layout_changed = match &self.prev_layout {
@@ -100,33 +104,66 @@ impl Renderer {
         let bottom_row = host_rows.saturating_sub(1);
         let area_rows = vt_rows.min(bottom_row);
         let area_cols = vt_cols.min(host_cols);
+        let canvas_rows = bottom_row;
+        let canvas_cols = host_cols;
 
-        let mut new_grid = vec![GridCell::default(); area_cols * area_rows];
-        for row in 0..area_rows {
+        let mut new_grid = vec![GridCell::default(); canvas_cols * canvas_rows];
+        let fill_rows = vt_rows.min(canvas_rows);
+        let fill_cols = vt_cols.min(canvas_cols);
+        for row in 0..fill_rows {
             let line = vt.line(row);
-            for col in 0..area_cols {
+            for col in 0..fill_cols {
                 let cell = &line[col];
-                let target = &mut new_grid[row * area_cols + col];
+                let target = &mut new_grid[row * canvas_cols + col];
                 target.ch = cell.char();
                 target.width = cell.width();
                 target.pen = *cell.pen();
             }
         }
 
+        // 浮层最后合成,不修改录制帧状态;关闭后 grid diff 会恢复底层内容
+        let mut popup_range: Option<(usize, usize)> = None;
+        if let Some(lines) = popup {
+            if canvas_rows > 0 && !lines.is_empty() && canvas_cols > 0 {
+                let visible = lines.len().min(canvas_rows).min(8);
+                let start_row = canvas_rows - visible;
+                let mut inverse = Pen::default();
+                inverse.set_inverse();
+                for (offset, line) in lines.iter().take(visible).enumerate() {
+                    let row = start_row + offset;
+                    let pen = if line.selected {
+                        inverse
+                    } else {
+                        Pen::default()
+                    };
+                    let mut chars = line.text.chars();
+                    for col in 0..canvas_cols {
+                        let ch = chars.next().unwrap_or(' ');
+                        new_grid[row * canvas_cols + col] = GridCell {
+                            ch,
+                            width: 1,
+                            pen,
+                        };
+                    }
+                }
+                popup_range = Some((start_row, visible));
+            }
+        }
+
         let size_changed =
-            self.prev_cols != area_cols || self.prev_rows != area_rows || layout_changed;
+            self.prev_cols != canvas_cols || self.prev_rows != canvas_rows || layout_changed;
         if size_changed {
-            // 布局变化后重新绘制整个录制区域
-            self.prev_grid = vec![GridCell::default(); area_cols * area_rows];
-            self.prev_cols = area_cols;
-            self.prev_rows = area_rows;
+            // 布局变化后重新绘制整个可用画布
+            self.prev_grid = vec![GridCell::default(); canvas_cols * canvas_rows];
+            self.prev_cols = canvas_cols;
+            self.prev_rows = canvas_rows;
         }
 
         let mut wrote_frame = false;
-        for row in 0..area_rows {
+        for row in 0..canvas_rows {
             let mut col = 0;
-            while col < area_cols {
-                let idx = row * area_cols + col;
+            while col < canvas_cols {
+                let idx = row * canvas_cols + col;
                 if self.prev_grid.get(idx) == Some(&new_grid[idx]) {
                     col += 1;
                     continue;
@@ -140,8 +177,8 @@ impl Renderer {
                 let start = col;
                 let pen = new_grid[idx].pen;
                 let mut end = col + 1;
-                while end < area_cols {
-                    let eidx = row * area_cols + end;
+                while end < canvas_cols {
+                    let eidx = row * canvas_cols + end;
                     if self.prev_grid.get(eidx) == Some(&new_grid[eidx])
                         || new_grid[eidx].pen != pen
                     {
@@ -153,7 +190,7 @@ impl Renderer {
                 queue!(out, MoveTo(start as u16, row as u16))?;
                 write_sgr(out, &pen)?;
                 for c in start..end {
-                    let cell = &new_grid[row * area_cols + c];
+                    let cell = &new_grid[row * canvas_cols + c];
                     if cell.width == 0 {
                         continue;
                     }
@@ -172,14 +209,12 @@ impl Renderer {
         self.prev_grid = new_grid;
 
         // 底栏固定占用宿主最后一行
-        let bottom = match (command, search, visual, message) {
-            (Some(cmd), _, _, _) => format!(":{}", cmd).chars().take(host_cols).collect::<String>(),
-            (None, Some(query), _, _) => format!("/{}", query)
-                .chars()
-                .take(host_cols)
-                .collect::<String>(),
-            (None, None, _, Some(msg)) => format_message_line(msg, host_cols),
-            (None, None, Some((start_ms, end_ms, cursor_ms)), _) => format_visual_line(
+        let bottom = match (command, search, visual, message, status) {
+            (Some(cmd), _, _, _, _) => format_prompt_line(':', cmd, host_cols),
+            (None, Some(query), _, _, _) => format_prompt_line('/', query, host_cols),
+            (None, None, _, Some(msg), _) => format_message_line(msg, host_cols),
+            (None, None, _, None, Some(status)) => format_status_line(status, host_cols),
+            (None, None, Some((start_ms, end_ms, cursor_ms)), None, None) => format_visual_line(
                 path,
                 gap_label,
                 start_ms,
@@ -190,7 +225,7 @@ impl Renderer {
                 search_info,
                 pending_count,
             ),
-            (None, None, None, None) => format_bottom_line(
+            (None, None, None, None, None) => format_bottom_line(
                 path,
                 gap_label,
                 current_ms,
@@ -208,9 +243,13 @@ impl Renderer {
             self.prev_bottom = Some(bottom);
         }
 
-        // 录制光标仅在可见且落在裁剪区域内时显示
+        // 录制光标仅在可见、落在裁剪区域内且未被浮层覆盖时显示
         let cursor = vt.cursor();
-        let cursor_target = if cursor.visible && cursor.row < area_rows && area_cols > 0 {
+        let covered = popup_range
+            .map(|(start, height)| cursor.row >= start && cursor.row < start + height)
+            .unwrap_or(false);
+        let cursor_target = if cursor.visible && cursor.row < area_rows && area_cols > 0 && !covered
+        {
             let col = if cursor.col >= area_cols {
                 area_cols - 1
             } else {
@@ -372,6 +411,10 @@ fn format_visual_line(
 fn format_message_line(message: &str, host_cols: usize) -> String {
     let raw = format!("E: {}", message);
     raw.chars().take(host_cols).collect()
+}
+
+fn format_status_line(status: &str, host_cols: usize) -> String {
+    status.chars().take(host_cols).collect()
 }
 
 fn display_path(path: &Path) -> String {
@@ -557,5 +600,135 @@ mod tests {
         assert_eq!(format_message_line("unknown command", 80), "E: unknown command");
         let line = format_message_line("save failed: permission denied", 12);
         assert_eq!(line, "E: save fail");
+        assert_eq!(
+            format_status_line("smart_seek = off", 80),
+            "smart_seek = off"
+        );
+        assert_eq!(
+            format_status_line("smart_seek = on    smart_seek_margin = 0.001s", 14),
+            "smart_seek = o"
+        );
+    }
+
+    #[test]
+    fn popup_overlay_renders_and_restores_underlying_frame() {
+        let mut vt = Vt::builder()
+            .size(12, 3)
+            .scrollback_limit(0)
+            .build();
+        vt.feed_str("AAAA\r\nBBBB\r\nCCCC");
+        let dump_before = vt.dump();
+        let mut renderer = Renderer::new();
+        let mut out = Vec::new();
+
+        // 建立底层画面
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                12,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("AAAA"));
+
+        out.clear();
+        let popup = vec![
+            PopupLine {
+                text: "gap-up    Move gap up".to_string(),
+                selected: true,
+            },
+            PopupLine {
+                text: "detail line".to_string(),
+                selected: false,
+            },
+        ];
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                12,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("gap-up"));
+        assert!(rendered.contains("detail"));
+        assert!(rendered.contains("\x1b[0;7m"));
+        assert_eq!(vt.dump(), dump_before);
+
+        // 关闭浮层后恢复底层内容
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                12,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let restored = String::from_utf8_lossy(&out);
+        assert!(restored.contains("BBBB") || restored.contains("CCCC"));
+        assert_eq!(vt.dump(), dump_before);
+
+        // 宿主行数不足时隐藏浮层,不崩溃
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                12,
+                1,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&out).contains("gap-up"));
     }
 }
