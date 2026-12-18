@@ -17,7 +17,7 @@
 - Days in time displays are fixed 24-hour durations (`1d = 24h = 86400s`) with no calendar dates, daylight saving, months, or years; durations of 30 or more days show as integer days.
 - Time display omits zero units and shows seconds with three decimals when the seconds component is non-zero or no larger unit exists; zero duration displays as `0.000s`.
 - Editing is keyboard-only; there is no mouse support.
-- Search is literal, case-sensitive, and non-wrapping across the timeline; it does not support regular expressions, ignorecase/smartcase, or match highlighting. Patterns match logical lines across soft wraps but not across hard newlines.
+- Search is literal, case-sensitive, and non-wrapping across the timeline; it does not support regular expressions, ignorecase/smartcase, or highlighting overlapping matches. Patterns match logical lines across soft wraps but not across hard newlines. Only matches visible on the current frame are highlighted (inverse toggle); matches scrolled off screen are reflected only in the bottom bar hit count.
 - Search runs synchronously and cannot be cancelled midway through a long scan. Visual mode does not bind search or history verbs.
 - Count prefixes saturate at `u32::MAX`; commands accept non-negative decimal counts with the same saturation.
 - Smart seek only skips ranges with no visible screen cell, pen, size, or cursor changes; mode-only sequences and `i`/`m`/`x` events are not change points. The change-point index is built lazily on the first smart seek and invalidated by cut/undo/redo.

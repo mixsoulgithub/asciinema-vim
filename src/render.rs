@@ -1,5 +1,6 @@
 use crate::complete::PopupLine;
 use crate::prompt::format_prompt_line;
+use crate::search;
 use avt::{Color, Pen, Vt};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
@@ -73,6 +74,7 @@ impl Renderer {
         message: Option<&str>,
         status: Option<&str>,
         popup: Option<&[PopupLine]>,
+        highlight: Option<&str>,
     ) -> std::io::Result<()> {
         let (vt_cols, vt_rows) = vt.size();
         let layout_changed = match &self.prev_layout {
@@ -118,6 +120,26 @@ impl Renderer {
                 target.ch = cell.char();
                 target.width = cell.width();
                 target.pen = *cell.pen();
+            }
+        }
+
+        // 只对当前帧上可见的匹配做反显 toggle,不改字符和宽度
+        if let Some(pattern) = highlight {
+            let masks = search::highlight_masks(vt, pattern);
+            let rows = fill_rows.min(masks.len());
+            for row in 0..rows {
+                let mask_row = &masks[row];
+                let cols = fill_cols.min(mask_row.len());
+                for col in 0..cols {
+                    if mask_row[col] {
+                        let pen = &mut new_grid[row * canvas_cols + col].pen;
+                        if pen.is_inverse() {
+                            pen.unset_inverse();
+                        } else {
+                            pen.set_inverse();
+                        }
+                    }
+                }
             }
         }
 
@@ -640,6 +662,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert!(String::from_utf8_lossy(&out).contains("AAAA"));
@@ -673,6 +696,7 @@ mod tests {
                 None,
                 None,
                 Some(&popup),
+                None,
             )
             .unwrap();
         let rendered = String::from_utf8_lossy(&out);
@@ -697,6 +721,7 @@ mod tests {
                 None,
                 None,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -727,8 +752,174 @@ mod tests {
                 None,
                 None,
                 Some(&popup),
+                None,
             )
             .unwrap();
         assert!(!String::from_utf8_lossy(&out).contains("gap-up"));
+    }
+
+    #[test]
+    fn highlight_toggles_inverse_and_restores_after_diff() {
+        let mut vt = Vt::builder()
+            .size(10, 2)
+            .scrollback_limit(0)
+            .build();
+        vt.feed_str("AB\x1b[7mC\x1b[0m");
+        let dump_before = vt.dump();
+        let mut renderer = Renderer::new();
+        let mut out = Vec::new();
+
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                10,
+                3,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let baseline_bottom = renderer.prev_bottom.clone();
+        let original_pens: Vec<Pen> = renderer.prev_grid[..3].iter().map(|c| c.pen).collect();
+        assert!(!original_pens[0].is_inverse());
+        assert!(!original_pens[1].is_inverse());
+        assert!(original_pens[2].is_inverse());
+        let original_chars: Vec<char> = renderer.prev_grid[..3].iter().map(|c| c.ch).collect();
+        let original_widths: Vec<u8> = renderer.prev_grid[..3].iter().map(|c| c.width).collect();
+
+        // 高亮时普通 cell 反显,原本反显的 cell 翻转为非反显
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                10,
+                3,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                Some("ABC"),
+            )
+            .unwrap();
+        assert!(renderer.prev_grid[0].pen.is_inverse());
+        assert!(renderer.prev_grid[1].pen.is_inverse());
+        assert!(!renderer.prev_grid[2].pen.is_inverse());
+        assert_eq!(
+            renderer.prev_grid[..3]
+                .iter()
+                .map(|c| c.ch)
+                .collect::<Vec<_>>(),
+            original_chars
+        );
+        assert_eq!(
+            renderer.prev_grid[..3]
+                .iter()
+                .map(|c| c.width)
+                .collect::<Vec<_>>(),
+            original_widths
+        );
+        assert_eq!(renderer.prev_bottom, baseline_bottom);
+        assert_eq!(vt.dump(), dump_before);
+
+        // 取消高亮后 diff 重绘恢复原 pen 和字符
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                10,
+                3,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            renderer.prev_grid[..3]
+                .iter()
+                .map(|c| c.pen)
+                .collect::<Vec<_>>(),
+            original_pens
+        );
+        let restored = String::from_utf8_lossy(&out);
+        assert!(restored.contains("AB"));
+        assert!(restored.contains('C'));
+        assert_eq!(renderer.prev_bottom, baseline_bottom);
+        assert_eq!(vt.dump(), dump_before);
+    }
+
+    #[test]
+    fn highlight_is_covered_by_popup_pen() {
+        let mut vt = Vt::builder()
+            .size(12, 3)
+            .scrollback_limit(0)
+            .build();
+        vt.feed_str("AAAA\r\nBBBB\r\nCCCC");
+        let dump_before = vt.dump();
+        let mut renderer = Renderer::new();
+        let mut out = Vec::new();
+        let popup = vec![PopupLine {
+            text: "popup".to_string(),
+            selected: false,
+        }];
+
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                12,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+                Some("CCCC"),
+            )
+            .unwrap();
+        // 浮层覆盖最后一行,覆盖区域使用浮层 pen(default 非反显)
+        let row2 = 2 * 12;
+        for col in 0..12 {
+            assert!(!renderer.prev_grid[row2 + col].pen.is_inverse());
+        }
+        assert_eq!(renderer.prev_grid[row2].ch, 'p');
+        assert_eq!(vt.dump(), dump_before);
     }
 }

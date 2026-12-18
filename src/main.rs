@@ -9,6 +9,7 @@ mod prompt;
 mod render;
 mod replay;
 mod search;
+mod timeline;
 mod verbs;
 
 use app::{App, KeyCodeLike};
@@ -211,6 +212,7 @@ fn draw<W: Write>(
         message,
         status,
         popup_lines.as_deref(),
+        app.last_pattern.as_deref(),
     )?;
     out.flush()
 }

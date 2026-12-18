@@ -1,5 +1,6 @@
 use crate::cast::{Cast, Event};
 use crate::replay::Replay;
+use crate::timeline::TimelineIndex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
@@ -9,9 +10,18 @@ pub struct FrameState {
 }
 
 // 用独立 Replay 计算 Frame(t_ms) 的尺寸与 dump
+#[allow(dead_code)]
 pub fn frame_state(cast: &Cast, t_ms: i64) -> Result<FrameState, String> {
+    frame_state_with_index(cast, t_ms, None)
+}
+
+pub fn frame_state_with_index(
+    cast: &Cast,
+    t_ms: i64,
+    index: Option<&TimelineIndex>,
+) -> Result<FrameState, String> {
     let mut replay = Replay::new(cast);
-    replay.seek(&cast.events, &cast.header, t_ms)?;
+    replay.seek_with_index(&cast.events, &cast.header, t_ms, index)?;
     let (cols, rows) = replay.vt.size();
     Ok(FrameState {
         cols,
@@ -102,6 +112,7 @@ mod tests {
                 .collect(),
             trailing_comments: Vec::new(),
             recovered: None,
+            from_disk: false,
         }
     }
 

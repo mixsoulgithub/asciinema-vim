@@ -1,12 +1,13 @@
 use crate::cast::{Cast, Event};
-use crate::changes;
 use crate::complete::{self, CompletionState};
 use crate::config::{self, Config};
 use crate::cut;
 use crate::prompt::{Prompt, PromptEdit, PromptKey};
 use crate::replay::Replay;
 use crate::search;
+use crate::timeline::{self, TimelineIndex};
 use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
+use std::sync::Arc;
 use std::time::Instant;
 
 const GAP_LADDER_MS: [i64; 6] = [10, 100, 1000, 60_000, 3_600_000, 86_400_000];
@@ -62,7 +63,11 @@ pub struct App {
     pub message: Option<String>,
     pub status_message: Option<String>,
     pub prefs: Config,
-    change_times_cache: Option<Vec<i64>>,
+    // 事件序列代;cut/undo/redo 后递增使旧索引失效
+    timeline_generation: u64,
+    timeline_index: Option<(u64, Arc<TimelineIndex>)>,
+    // 仅未经 cut/undo/redo 的磁盘 cast 允许读写时间线缓存
+    cache_allowed: bool,
     pub exit: bool,
 }
 
@@ -96,15 +101,42 @@ impl App {
             message: None,
             status_message: cast.recovered.as_ref().map(|r| r.message()),
             prefs,
-            change_times_cache: None,
+            timeline_generation: 0,
+            timeline_index: None,
+            cache_allowed: true,
             exit: false,
         }
     }
 
+    fn invalidate_timeline(&mut self) {
+        self.timeline_generation = self.timeline_generation.wrapping_add(1);
+        self.timeline_index = None;
+    }
+
+    pub fn ensure_index(&mut self, cast: &Cast) -> Result<Arc<TimelineIndex>, String> {
+        let valid = self
+            .timeline_index
+            .as_ref()
+            .map(|(generation, _)| *generation == self.timeline_generation)
+            .unwrap_or(false);
+        if !valid {
+            let cache_dir = timeline::default_cache_dir();
+            let index =
+                timeline::load_or_build(cast, cache_dir.as_deref(), self.cache_allowed)?;
+            self.timeline_index = Some((self.timeline_generation, index));
+        }
+        Ok(Arc::clone(&self.timeline_index.as_ref().unwrap().1))
+    }
+
     fn seek_to(&mut self, cast: &Cast, t_ms: i64, now: Instant) -> Result<(), String> {
+        let index = self.ensure_index(cast)?;
         self.current_ms = t_ms.clamp(0, self.total_ms);
-        self.replay
-            .seek(&cast.events, &cast.header, self.current_ms)?;
+        self.replay.seek_with_index(
+            &cast.events,
+            &cast.header,
+            self.current_ms,
+            Some(index.as_ref()),
+        )?;
         if self.playing {
             // 播放中跳转后以新位置重新设置锚点
             self.play_anchor_ms = self.current_ms;
@@ -122,8 +154,9 @@ impl App {
         }
 
         // 修改事件前先独立计算剪切两端的帧状态
-        let state_s = cut::frame_state(cast, s)?;
-        let state_e = cut::frame_state(cast, e)?;
+        let index = self.ensure_index(cast)?;
+        let state_s = cut::frame_state_with_index(cast, s, Some(&index))?;
+        let state_e = cut::frame_state_with_index(cast, e, Some(&index))?;
         let new_events = cut::compute_cut_events(cast, s, e, &state_s, &state_e);
 
         self.undo_stack.push(UndoState {
@@ -136,7 +169,8 @@ impl App {
         self.current_ms = s.min(self.total_ms);
         self.mode = Mode::Normal;
         self.search_state = None;
-        self.change_times_cache = None;
+        self.invalidate_timeline();
+        self.cache_allowed = false;
         self.replay.reset(&cast.header);
         self.replay
             .seek(&cast.events, &cast.header, self.current_ms)?;
@@ -153,7 +187,8 @@ impl App {
         self.total_ms = cast.total_ms();
         self.current_ms = self.current_ms.min(self.total_ms);
         self.search_state = None;
-        self.change_times_cache = None;
+        self.invalidate_timeline();
+        self.cache_allowed = false;
         self.replay.reset(&cast.header);
         self.replay
             .seek(&cast.events, &cast.header, self.current_ms)?;
@@ -345,13 +380,8 @@ impl App {
     }
 
     pub fn change_times(&mut self, cast: &Cast) -> Result<&[i64], String> {
-        if self.change_times_cache.is_none() {
-            self.change_times_cache = Some(changes::compute_change_times(
-                &cast.events,
-                &cast.header,
-            )?);
-        }
-        Ok(self.change_times_cache.as_deref().unwrap())
+        self.ensure_index(cast)?;
+        Ok(&self.timeline_index.as_ref().unwrap().1.change_times)
     }
 
     fn smart_seek_target(
@@ -534,7 +564,13 @@ impl App {
 
     fn execute_search(&mut self, cast: &Cast, pattern: &str) -> Result<(), String> {
         self.last_pattern = Some(pattern.to_string());
-        let hits = search::find_all_hits(&cast.events, &cast.header, pattern)?;
+        let index = self.ensure_index(cast)?;
+        let hits = search::find_all_hits(
+            &index,
+            &cast.events,
+            &cast.header,
+            pattern,
+        )?;
         if hits.is_empty() {
             self.search_state = None;
             self.message = Some("pattern not found".to_string());
@@ -563,7 +599,13 @@ impl App {
         if rebuilt {
             // 编辑或新一轮搜索后缓存失效,按当前事件重建全部命中
             let pattern = self.last_pattern.clone().unwrap_or_default();
-            let hits = search::find_all_hits(&cast.events, &cast.header, &pattern)?;
+            let index = self.ensure_index(cast)?;
+            let hits = search::find_all_hits(
+                &index,
+                &cast.events,
+                &cast.header,
+                &pattern,
+            )?;
             if hits.is_empty() {
                 self.message = Some("pattern not found".to_string());
                 return Ok(());
@@ -1161,25 +1203,27 @@ mod tests {
     }
 
     #[test]
-    fn cut_rebuilds_snapshots_and_seek_matches_fresh() {
+    fn cut_invalidates_index_and_seek_matches_fresh() {
         let mut cast = timeline_cast();
         let mut app = App::new(&cast);
-        // 先触发一次旧时间线的快照构建
+        // 先触发一次旧时间线的索引构建
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('h'));
-        assert!(!app.replay.snapshots.is_empty());
+        assert!(!app.ensure_index(&cast).unwrap().checkpoints.is_empty());
 
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('d'));
         assert_eq!(app.total_ms, 1000);
+        assert!(app.timeline_index.is_none());
 
-        // 剪切后快照来自新时间线,任意时间点帧与从头回放一致
+        // 剪切后索引来自新时间线,任意时间点帧与从头回放一致
+        let index = app.ensure_index(&cast).unwrap();
         for t in [0, 500, 1000] {
             app.current_ms = t;
             app.replay
-                .seek(&cast.events, &cast.header, t)
+                .seek_with_index(&cast.events, &cast.header, t, Some(&index))
                 .unwrap();
             let mut fresh = Replay::new(&cast);
             fresh.seek(&cast.events, &cast.header, t).unwrap();
@@ -1187,9 +1231,8 @@ mod tests {
             assert_eq!(app.replay.vt.size(), fresh.vt.size());
             assert_eq!(app.replay.vt.cursor(), fresh.vt.cursor());
         }
-        assert!(app
-            .replay
-            .snapshots
+        assert!(index
+            .checkpoints
             .iter()
             .all(|s| s.applied <= cast.events.len()));
     }
@@ -1495,6 +1538,78 @@ mod tests {
         assert_eq!(app.total_ms, 2000);
         press(&mut app, &mut cast, KeyCodeLike::Char('n'));
         assert_eq!(app.current_ms, 1000);
+    }
+
+    #[test]
+    fn highlight_pattern_follows_last_search_including_failed_search() {
+        let mut cast = search_cast();
+        let mut app = App::new(&cast);
+        assert!(app.last_pattern.is_none());
+
+        type_pattern(&mut app, &mut cast, "needle");
+        assert_eq!(app.last_pattern.as_deref(), Some("needle"));
+        let masks =
+            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(
+            masks[0][..6].iter().filter(|&&on| on).count(),
+            6
+        );
+
+        // 失败搜索也会更新 last_pattern;当前帧无匹配时高亮为空
+        type_pattern(&mut app, &mut cast, "zzz");
+        assert_eq!(app.last_pattern.as_deref(), Some("zzz"));
+        let masks =
+            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert!(masks.iter().all(|row| row.iter().all(|&on| !on)));
+    }
+
+    #[test]
+    fn highlight_recomputes_after_cut_and_undo_when_cache_is_cleared() {
+        let mut cast = search_cast();
+        let mut app = no_smart_app(&cast);
+        type_pattern(&mut app, &mut cast, "needle");
+        assert_eq!(app.current_ms, 1000);
+        assert!(app.search_state.is_some());
+
+        // 手动 seek 到无匹配的帧后,高亮随当前帧消失
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 0);
+        let masks =
+            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert!(masks.iter().all(|row| row.iter().all(|&on| !on)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 1000);
+        let masks =
+            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(
+            masks[0][..6].iter().filter(|&&on| on).count(),
+            6
+        );
+
+        // cut 清空命中缓存但保留 last_pattern,高亮仍按当前帧计算
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert!(app.search_state.is_none());
+        assert_eq!(app.current_ms, 1000);
+        let masks =
+            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(
+            masks[0][..6].iter().filter(|&&on| on).count(),
+            6
+        );
+
+        // undo 同样清空缓存,恢复后的当前帧仍按 last_pattern 高亮
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert!(app.search_state.is_none());
+        assert_eq!(app.current_ms, 1000);
+        let masks =
+            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(
+            masks[0][..6].iter().filter(|&&on| on).count(),
+            6
+        );
     }
 
     fn three_hit_cast() -> Cast {
@@ -2163,14 +2278,13 @@ mod tests {
         assert_eq!(app.current_ms, 3999);
         assert_eq!(app.play_anchor_ms, 3999);
 
-        // smart_seek=false 恢复严格 gap 步进且不构建变化点
+        // smart_seek=false 恢复严格 gap 步进
         let mut cast = idle_cast();
         let mut app = no_smart_app(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 1000);
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 2000);
-        assert!(app.change_times_cache.is_none());
     }
 
     #[test]
@@ -2203,18 +2317,18 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('d'));
-        assert!(app.change_times_cache.is_none());
+        assert!(app.timeline_index.is_none());
         let expected = crate::changes::compute_change_times(&cast.events, &cast.header).unwrap();
         assert_eq!(app.change_times(&cast).unwrap(), expected.as_slice());
 
         press(&mut app, &mut cast, KeyCodeLike::Char('u'));
-        assert!(app.change_times_cache.is_none());
+        assert!(app.timeline_index.is_none());
         assert_eq!(
             app.change_times(&cast).unwrap(),
             &[0, 500, 1000, 1500, 2000]
         );
         press(&mut app, &mut cast, KeyCodeLike::CtrlR);
-        assert!(app.change_times_cache.is_none());
+        assert!(app.timeline_index.is_none());
     }
 
     #[test]

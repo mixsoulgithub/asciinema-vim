@@ -1,17 +1,8 @@
 use crate::cast::{Cast, Event, Header};
+use crate::timeline::TimelineIndex;
 use avt::Vt;
 
-#[derive(Debug, Clone)]
-pub struct Snapshot {
-    // 已应用事件数(0..=events.len())
-    pub applied: usize,
-    // 应用完第 applied 个事件后的绝对时间;applied 为 0 时视作 0
-    pub t_ms: i64,
-    pub cols: usize,
-    pub rows: usize,
-    // Vt::dump() 的输出
-    pub dump: String,
-}
+pub use crate::timeline::Snapshot;
 
 #[derive(Debug, Clone)]
 pub struct EventEffect {
@@ -25,31 +16,15 @@ pub struct Replay {
     pub applied: usize,
     // 当前 vt 对应的绝对时间
     pub t_ms: i64,
-    // 按 applied 升序
-    pub snapshots: Vec<Snapshot>,
-    // 自上一个快照以来的累计输出字节数、事件数、时间差
-    pub bytes_since: usize,
-    pub events_since: usize,
-    pub t_since_ms: i64,
-    // 当前屏幕每行渲染后的文本,用于搜索
-    pub row_text: Vec<String>,
 }
 
 impl Replay {
     pub fn new(cast: &Cast) -> Replay {
-        let vt = new_vt(cast.header.cols, cast.header.rows);
-        let mut replay = Replay {
-            vt,
+        Replay {
+            vt: new_vt(cast.header.cols, cast.header.rows),
             applied: 0,
             t_ms: 0,
-            snapshots: Vec::new(),
-            bytes_since: 0,
-            events_since: 0,
-            t_since_ms: 0,
-            row_text: Vec::new(),
-        };
-        replay.rebuild_row_text();
-        replay
+        }
     }
 
     // 从 0 重置全部状态,供剪切或撤销后使用
@@ -57,17 +32,6 @@ impl Replay {
         self.vt = new_vt(header.cols, header.rows);
         self.applied = 0;
         self.t_ms = 0;
-        self.snapshots.clear();
-        self.bytes_since = 0;
-        self.events_since = 0;
-        self.t_since_ms = 0;
-        self.rebuild_row_text();
-    }
-
-    // 删除所有 applied >= 该值的快照
-    #[allow(dead_code)]
-    pub fn invalidate_from(&mut self, applied: usize) {
-        self.snapshots.retain(|s| s.applied < applied);
     }
 
     // 跳转到 target_t_ms,使 vt 变成 Frame(target_t_ms)
@@ -77,41 +41,34 @@ impl Replay {
         header: &Header,
         target_t_ms: i64,
     ) -> Result<(), String> {
+        self.seek_with_index(events, header, target_t_ms, None)
+    }
+
+    // 优先使用共享索引中的最近 checkpoint 恢复,再补齐剩余事件
+    pub fn seek_with_index(
+        &mut self,
+        events: &[Event],
+        header: &Header,
+        target_t_ms: i64,
+        index: Option<&TimelineIndex>,
+    ) -> Result<(), String> {
         let target_applied = events.partition_point(|e| e.t_ms <= target_t_ms);
+        let checkpoint = index.and_then(|idx| idx.checkpoint_at_or_before(target_applied));
 
         if self.applied <= target_applied {
-            // 当前状态在目标之前,直接向前喂事件
+            // 前向跳转:若 checkpoint 比当前更靠前则直接恢复它
+            if let Some(snap) = checkpoint.filter(|s| s.applied > self.applied) {
+                restore_snapshot(self, snap);
+            }
             return self.feed_to(events, target_applied);
         }
 
-        // 需要回退:找 applied <= target_applied 的最大快照
-        let found = self
-            .snapshots
-            .iter()
-            .rposition(|s| s.applied <= target_applied);
-
-        if let Some(idx) = found {
-            let snap = self.snapshots[idx].clone();
-            self.snapshots.truncate(idx + 1);
-            self.vt = new_vt(snap.cols, snap.rows);
-            self.vt.feed_str(&snap.dump);
-            self.applied = snap.applied;
-            self.t_ms = snap.t_ms;
-            self.bytes_since = 0;
-            self.events_since = 0;
-            self.t_since_ms = 0;
-            self.rebuild_row_text();
+        // 需要回退:恢复最近 checkpoint,没有则从 0 开始
+        if let Some(snap) = checkpoint {
+            restore_snapshot(self, snap);
         } else {
-            self.snapshots.clear();
-            self.vt = new_vt(header.cols, header.rows);
-            self.applied = 0;
-            self.t_ms = 0;
-            self.bytes_since = 0;
-            self.events_since = 0;
-            self.t_since_ms = 0;
-            self.rebuild_row_text();
+            self.reset(header);
         }
-
         self.feed_to(events, target_applied)
     }
 
@@ -122,30 +79,9 @@ impl Replay {
         }
         let idx = self.applied;
         let event = &events[idx];
-
-        let last_snapshot_t = self
-            .snapshots
-            .iter()
-            .rev()
-            .find(|s| s.applied <= self.applied)
-            .map(|s| s.t_ms)
-            .unwrap_or(0);
-
         let effect = apply_event(&mut self.vt, event, idx)?;
         self.applied += 1;
         self.t_ms = event.t_ms;
-        self.refresh_row_text(&effect);
-
-        if event.code == "o" {
-            self.bytes_since += event.data.len();
-        }
-        self.events_since += 1;
-        self.t_since_ms = event.t_ms - last_snapshot_t;
-
-        if self.t_since_ms >= 1000 || self.bytes_since >= 262144 || self.events_since >= 1000 {
-            self.record_snapshot();
-        }
-
         Ok(effect)
     }
 
@@ -155,37 +91,13 @@ impl Replay {
         }
         Ok(())
     }
+}
 
-    fn rebuild_row_text(&mut self) {
-        self.row_text = row_text_of_vt(&self.vt);
-    }
-
-    fn refresh_row_text(&mut self, effect: &EventEffect) {
-        refresh_row_text(
-            &mut self.row_text,
-            &self.vt,
-            &effect.changed_lines,
-            effect.rebuild_all,
-        );
-    }
-
-    fn record_snapshot(&mut self) {
-        let (cols, rows) = self.vt.size();
-        let snapshot = Snapshot {
-            applied: self.applied,
-            t_ms: self.t_ms,
-            cols,
-            rows,
-            dump: self.vt.dump(),
-        };
-        let pos = self.snapshots.partition_point(|s| s.applied < self.applied);
-        if pos >= self.snapshots.len() || self.snapshots[pos].applied != self.applied {
-            self.snapshots.insert(pos, snapshot);
-        }
-        self.bytes_since = 0;
-        self.events_since = 0;
-        self.t_since_ms = 0;
-    }
+fn restore_snapshot(replay: &mut Replay, snap: &Snapshot) {
+    replay.vt = new_vt(snap.cols, snap.rows);
+    replay.vt.feed_str(&snap.dump);
+    replay.applied = snap.applied;
+    replay.t_ms = snap.t_ms;
 }
 
 pub(crate) fn new_vt(cols: usize, rows: usize) -> Vt {
@@ -211,6 +123,7 @@ pub(crate) fn row_text_of_vt(vt: &Vt) -> Vec<String> {
     (0..rows).map(|row| row_text_of_line(vt, row)).collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn refresh_row_text(
     rows: &mut Vec<String>,
     vt: &Vt,
@@ -309,7 +222,6 @@ mod tests {
         let replay = Replay::new(&cast);
         assert_eq!(replay.applied, 0);
         assert_eq!(replay.t_ms, 0);
-        assert!(replay.snapshots.is_empty());
     }
 
     #[test]
@@ -381,71 +293,85 @@ mod tests {
     }
 
     #[test]
-    fn threshold_time_creates_snapshot() {
-        // 事件 t_ms: 0, 999, 1000
-        let cast = parse("[0, \"o\", \"a\"]\n[0.999, \"o\", \"b\"]\n[0.001, \"o\", \"c\"]\n");
-        let mut replay = Replay::new(&cast);
-        replay
-            .seek(&cast.events, &cast.header, 1000)
-            .unwrap();
-        let applied: Vec<usize> = replay.snapshots.iter().map(|s| s.applied).collect();
-        assert_eq!(applied, vec![3]);
-        assert_eq!(replay.snapshots[0].t_ms, 1000);
+    fn time_gaps_do_not_create_extra_snapshots() {
+        let mut events = String::new();
+        for i in 0..20 {
+            let interval = if i == 0 { 0.0 } else { 2.0 };
+            events.push_str(&format!("[{}, \"o\", \"a\"]\n", interval));
+        }
+        let cast = parse(&events);
+        let index = TimelineIndex::build(&cast.events, &cast.header).unwrap();
+        let applied: Vec<usize> = index.checkpoints.iter().map(|s| s.applied).collect();
+        assert_eq!(applied, vec![20]);
     }
 
     #[test]
     fn threshold_bytes_creates_snapshot() {
         let big = "x".repeat(262144);
         let text = format!(
-            "{{\"version\":3,\"term\":{{\"cols\":10,\"rows\":3}}}}\n{}\n",
-            serde_json::to_string(&serde_json::json!([0.1, "o", big])).unwrap()
+            "{{\"version\":3,\"term\":{{\"cols\":10,\"rows\":3}}}}\n{}\n{}\n",
+            serde_json::to_string(&serde_json::json!([0.1, "o", big])).unwrap(),
+            serde_json::to_string(&serde_json::json!([0.1, "o", "y"])).unwrap(),
         );
         let cast = Cast::parse(Path::new("x.cast"), &text).unwrap();
+        let index = TimelineIndex::build(&cast.events, &cast.header).unwrap();
+        let applied: Vec<usize> = index.checkpoints.iter().map(|s| s.applied).collect();
+        assert_eq!(applied, vec![1, 2]);
+
         let mut replay = Replay::new(&cast);
         replay
-            .seek(&cast.events, &cast.header, 100)
+            .seek_with_index(&cast.events, &cast.header, 100, Some(&index))
             .unwrap();
-        let applied: Vec<usize> = replay.snapshots.iter().map(|s| s.applied).collect();
-        assert_eq!(applied, vec![1]);
+        assert_eq!(replay.applied, 1);
+        replay
+            .seek_with_index(&cast.events, &cast.header, 200, Some(&index))
+            .unwrap();
+        let fresh = frame_fresh(&cast, 200);
+        assert_eq!(replay.vt.dump(), fresh.dump());
     }
 
     #[test]
     fn threshold_events_creates_snapshot() {
         let mut events = String::new();
-        for _ in 0..1000 {
-            events.push_str("[0, \"i\", \"\\u0003\"]\n");
+        for _ in 0..2500 {
+            events.push_str("[0.001, \"i\", \"x\"]\n");
         }
         let cast = parse(&events);
-        let mut replay = Replay::new(&cast);
-        replay.seek(&cast.events, &cast.header, 0).unwrap();
-        let applied: Vec<usize> = replay.snapshots.iter().map(|s| s.applied).collect();
-        assert_eq!(applied, vec![1000]);
+        let index = TimelineIndex::build(&cast.events, &cast.header).unwrap();
+        let applied: Vec<usize> = index.checkpoints.iter().map(|s| s.applied).collect();
+        assert_eq!(applied, vec![1000, 2000, 2500]);
     }
 
     #[test]
-    fn invalidate_from_removes_later_snapshots() {
+    fn seek_from_middle_checkpoint_matches_fresh_replay() {
         let mut events = String::new();
         for _ in 0..2500 {
-            events.push_str("[0, \"o\", \"a\"]\n");
+            events.push_str("[0.01, \"o\", \"x\"]\n");
         }
         let cast = parse(&events);
+        let index = TimelineIndex::build(&cast.events, &cast.header).unwrap();
+        let applied: Vec<usize> = index.checkpoints.iter().map(|s| s.applied).collect();
+        assert_eq!(applied, vec![1000, 2000, 2500]);
+
         let mut replay = Replay::new(&cast);
-        replay.seek(&cast.events, &cast.header, 0).unwrap();
-        assert_eq!(replay.snapshots.len(), 2);
-
-        replay.invalidate_from(2000);
-        assert_eq!(replay.snapshots.len(), 1);
-        assert_eq!(replay.snapshots[0].applied, 1000);
-
-        // 失效后向前和向后跳转仍与从头回放一致
-        let fresh = frame_fresh(&cast, 2000);
-        replay.seek(&cast.events, &cast.header, 0).unwrap();
-        assert_eq!(replay.vt.dump(), fresh.dump());
-        assert_eq!(replay.vt.size(), fresh.size());
-        assert_eq!(replay.vt.cursor(), fresh.cursor());
-        replay.seek(&cast.events, &cast.header, 2500).unwrap();
-        let fresh = frame_fresh(&cast, 2500);
-        assert_eq!(replay.vt.dump(), fresh.dump());
+        for t_ms in [21000, 12000, 15000, 22000, 5000, 25000] {
+            replay
+                .seek_with_index(&cast.events, &cast.header, t_ms, Some(&index))
+                .unwrap();
+            let fresh = frame_fresh(&cast, t_ms);
+            assert_eq!(replay.vt.dump(), fresh.dump(), "dump mismatch at t={}", t_ms);
+            assert_eq!(replay.vt.size(), fresh.size(), "size mismatch at t={}", t_ms);
+            assert_eq!(
+                replay.vt.cursor(),
+                fresh.cursor(),
+                "cursor mismatch at t={}",
+                t_ms
+            );
+            assert_eq!(
+                replay.applied,
+                cast.events.partition_point(|e| e.t_ms <= t_ms)
+            );
+        }
     }
 
     #[test]
@@ -466,25 +392,27 @@ mod tests {
             "[0.6, \"o\", \"last\\r\\n\"]\n",
         ));
         let total = cast.total_ms();
+        let index = TimelineIndex::build(&cast.events, &cast.header).unwrap();
 
-        // 随机访问时间点,触发快照恢复和从头回放
+        // 随机访问时间点,触发 checkpoint 恢复和从头回放
         let mut replay = Replay::new(&cast);
         let mut seed: u64 = 0x1234_5678;
         for _ in 0..40 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let t = (seed >> 33) as i64 % (total + 200);
-            replay.seek(&cast.events, &cast.header, t).unwrap();
+            replay
+                .seek_with_index(&cast.events, &cast.header, t, Some(&index))
+                .unwrap();
             let fresh = frame_fresh(&cast, t);
             assert_eq!(replay.vt.dump(), fresh.dump(), "dump mismatch at t={}", t);
             assert_eq!(replay.vt.size(), fresh.size(), "size mismatch at t={}", t);
             assert_eq!(replay.vt.cursor(), fresh.cursor(), "cursor mismatch at t={}", t);
         }
-        // 确认测试过程确实产生过快照
-        assert!(!replay.snapshots.is_empty());
+        assert!(!index.checkpoints.is_empty());
     }
 
     #[test]
-    fn row_text_handles_wide_unicode_spaces_and_resize() {
+    fn row_text_helpers_handle_wide_unicode_spaces_and_resize() {
         let cast = parse(concat!(
             "[0.1, \"o\", \"A\\u4e2dB\\r\\n\"]\n",
             "[0.1, \"o\", \"   \\r\\n\"]\n",
@@ -492,27 +420,25 @@ mod tests {
             "[0.1, \"o\", \"X\"]\n",
         ));
 
-        let mut replay = Replay::new(&cast);
-        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
-
-        replay.seek(&cast.events, &cast.header, 100).unwrap();
         // 宽字符尾格跳过,其余按列拼接
-        assert_eq!(replay.row_text[0], "A\u{4e2d}B      ");
-        assert_eq!(replay.row_text[1], "          ");
-        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+        let vt = frame_fresh(&cast, 100);
+        let rows = row_text_of_vt(&vt);
+        assert_eq!(rows[0], "A\u{4e2d}B      ");
+        assert_eq!(rows[1], "          ");
 
-        replay.seek(&cast.events, &cast.header, 200).unwrap();
+        let vt = frame_fresh(&cast, 200);
+        let rows = row_text_of_vt(&vt);
         // 空格行保持全空格
-        assert_eq!(replay.row_text[1], "          ");
-        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+        assert_eq!(rows[1], "          ");
 
-        replay.seek(&cast.events, &cast.header, 400).unwrap();
-        assert_eq!(replay.vt.size(), (6, 2));
-        assert_eq!(replay.row_text.len(), 2);
-        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+        let vt = frame_fresh(&cast, 400);
+        assert_eq!(vt.size(), (6, 2));
+        assert_eq!(row_text_of_vt(&vt).len(), 2);
 
-        // 回退到快照/小尺寸后仍保持一致
-        replay.seek(&cast.events, &cast.header, 100).unwrap();
-        assert_eq!(replay.row_text, row_text_of_vt(&replay.vt));
+        // refresh_row_text 与全量重建一致
+        let mut rows = row_text_of_vt(&new_vt(10, 3));
+        let vt = frame_fresh(&cast, 100);
+        refresh_row_text(&mut rows, &vt, &[0, 1, 2], false);
+        assert_eq!(rows, row_text_of_vt(&vt));
     }
 }

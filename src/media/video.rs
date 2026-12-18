@@ -134,9 +134,11 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
         args.line_height,
     )?;
     let mut renderer = vt_render::Renderer::new(options)?;
+    let cache_dir = crate::timeline::default_cache_dir();
+    let index = crate::timeline::load_or_build(&cast, cache_dir.as_deref(), true)?;
     let mut replay = Replay::new(&cast);
     replay
-        .seek(&cast.events, &cast.header, from_ms)
+        .seek_with_index(&cast.events, &cast.header, from_ms, Some(&index))
         .map_err(|e| format!("replay error: {}", e))?;
     let (canvas_cols, canvas_rows) = replay.vt.size();
     if canvas_cols == 0 || canvas_rows == 0 {

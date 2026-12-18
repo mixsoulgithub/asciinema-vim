@@ -1,5 +1,4 @@
 use crate::cast::{Event, Header};
-use crate::replay::{apply_event, new_vt};
 use avt::{Cell, Vt};
 
 fn cursor_state(vt: &Vt) -> (usize, usize, bool) {
@@ -14,76 +13,86 @@ fn rows_of(vt: &Vt) -> Vec<Vec<Cell>> {
         .collect()
 }
 
-// 懒构建变化点:按时间戳组比较可见帧 cell、尺寸和光标
-pub fn compute_change_times(events: &[Event], header: &Header) -> Result<Vec<i64>, String> {
-    let mut vt = new_vt(header.cols, header.rows);
-    let mut prev_cursor = cursor_state(&vt);
-    let mut prev_size = vt.size();
-    let mut prev_cells = rows_of(&vt);
-    let mut times = Vec::new();
-    let mut idx = 0;
+fn update_row_buffer(dst: &mut Vec<Cell>, cells: &[Cell]) -> bool {
+    if dst.as_slice() == cells {
+        return false;
+    }
+    dst.clear();
+    dst.extend_from_slice(cells);
+    true
+}
 
-    while idx < events.len() {
-        let t_ms = events[idx].t_ms;
-        let mut changed_lines = Vec::new();
-        let mut rebuild_all = false;
+// 增量维护可见帧变化检测,复用行缓冲避免每次分配
+pub struct ChangeTracker {
+    prev_cursor: (usize, usize, bool),
+    prev_size: (usize, usize),
+    prev_cells: Vec<Vec<Cell>>,
+}
 
-        while idx < events.len() && events[idx].t_ms == t_ms {
-            let effect = apply_event(&mut vt, &events[idx], idx)?;
-            if effect.rebuild_all {
-                rebuild_all = true;
-            } else {
-                changed_lines.extend(effect.changed_lines);
-            }
-            idx += 1;
+impl ChangeTracker {
+    pub fn new(vt: &Vt) -> ChangeTracker {
+        ChangeTracker {
+            prev_cursor: cursor_state(vt),
+            prev_size: vt.size(),
+            prev_cells: rows_of(vt),
         }
+    }
 
+    // 在时间戳组全部应用完后调用,返回该组是否产生可见变化
+    pub fn observe_group(
+        &mut self,
+        vt: &Vt,
+        changed_lines: &[usize],
+        rebuild_all: bool,
+    ) -> bool {
         let size = vt.size();
-        let cursor = cursor_state(&vt);
+        let cursor = cursor_state(vt);
         let mut visible_changed = false;
+        let rebuild = rebuild_all || size != self.prev_size;
 
-        if size != prev_size {
-            visible_changed = true;
-            rebuild_all = true;
-        }
-        if cursor != prev_cursor {
+        if size != self.prev_size {
             visible_changed = true;
         }
+        if cursor != self.prev_cursor {
+            visible_changed = true;
+        }
 
-        if rebuild_all || prev_cells.len() != size.1 {
-            let cells = rows_of(&vt);
-            if cells != prev_cells {
-                visible_changed = true;
+        if rebuild || self.prev_cells.len() != size.1 {
+            self.prev_cells.resize_with(size.1, Vec::new);
+            for row in 0..size.1 {
+                let cells = vt.line(row).cells();
+                if update_row_buffer(&mut self.prev_cells[row], cells) {
+                    visible_changed = true;
+                }
             }
-            prev_cells = cells;
         } else {
-            let mut seen = vec![false; prev_cells.len()];
-            for &row in &changed_lines {
-                if row < prev_cells.len() && !seen[row] {
-                    seen[row] = true;
+            for &row in changed_lines {
+                if row < self.prev_cells.len() {
                     let cells = vt.line(row).cells();
-                    if cells != prev_cells[row].as_slice() {
+                    if update_row_buffer(&mut self.prev_cells[row], cells) {
                         visible_changed = true;
-                        prev_cells[row] = cells.to_vec();
                     }
                 }
             }
         }
 
-        if visible_changed {
-            times.push(t_ms);
-        }
-        prev_size = size;
-        prev_cursor = cursor;
+        self.prev_size = size;
+        self.prev_cursor = cursor;
+        visible_changed
     }
+}
 
-    Ok(times)
+// 懒构建变化点:按时间戳组比较可见帧 cell、尺寸和光标
+#[allow(dead_code)]
+pub fn compute_change_times(events: &[Event], header: &Header) -> Result<Vec<i64>, String> {
+    Ok(crate::timeline::TimelineIndex::build(events, header)?.change_times)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cast::Cast;
+    use crate::replay::{apply_event, new_vt};
     use std::path::Path;
 
     fn parse(cols: usize, rows: usize, events: &str) -> Cast {

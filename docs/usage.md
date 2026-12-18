@@ -100,6 +100,8 @@ Press `/` in normal mode to enter a literal search pattern. The pattern is case-
 
 The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`. Visual mode ignores `/`, `n`, and `N`.
 
+With a remembered pattern, all visible matches on the current frame are highlighted by toggling inverse video while preserving each cell's foreground, background, and other attributes. A match crossing a soft wrap highlights cells on every physical row it covers; highlighting does not change the virtual terminal state or the cast. Matches that have scrolled off screen are only reflected in the bottom bar hit count. The `screenshot` and `video` export subcommands do not apply search highlighting.
+
 ## Commands
 
 Press `:` from normal mode. The command line accepts ASCII visible characters only; `Backspace` deletes, `Esc` cancels, and `Enter` executes. Command names and aliases come from the verb registry, with an optional decimal count argument (default 1; non-negative integer; overflow saturates):

@@ -49,6 +49,8 @@ pub struct Cast {
     pub trailing_comments: Vec<String>,
     // 仅加载时存在,不参与序列化
     pub recovered: Option<Recovery>,
+    // 是否由 Cast::load 从磁盘读取;内存 parse 的 cast 不读写磁盘缓存
+    pub from_disk: bool,
 }
 
 struct RawLine<'a> {
@@ -109,7 +111,9 @@ impl Cast {
     pub fn load(path: &Path) -> Result<Cast, String> {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-        Cast::parse_bytes(path, &bytes)
+        let mut cast = Cast::parse_bytes(path, &bytes)?;
+        cast.from_disk = true;
+        Ok(cast)
     }
 
     #[allow(dead_code)]
@@ -320,6 +324,7 @@ impl Cast {
             events,
             trailing_comments,
             recovered,
+            from_disk: false,
         })
     }
 
