@@ -6,6 +6,17 @@ asciinema-vim --version
 asciinema-vim --help
 ```
 
+Non-interactive media export uses the same binary with a subcommand:
+
+```bash
+asciinema-vim screenshot demo.cast --at 11.123 -o frame.png
+asciinema-vim video demo.cast --from 5 --to 15 -o clip.mp4
+asciinema-vim video demo.cast --from 5 --to 15 -o clip.gif
+asciinema-vim doctor --json
+```
+
+Screenshots and GIFs are rendered and encoded natively in Rust without ffmpeg; MP4 and WebM send native-rendered RGBA frames to ffmpeg for encoding only. Options, timing semantics, themes, resize behavior, and doctor output are documented in [export.md](export.md).
+
 `asciinema-vim` opens an asciicast v3 recording and starts paused at `0.000s`. The terminal enters alternate screen with raw input and restores it on exit, panic, `:q`, `:quit`, `:wq`, `:write-quit`, or `Ctrl+C`.
 
 ## Bottom bar

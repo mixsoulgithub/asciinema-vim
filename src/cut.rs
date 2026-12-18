@@ -101,6 +101,7 @@ mod tests {
                 })
                 .collect(),
             trailing_comments: Vec::new(),
+            recovered: None,
         }
     }
 

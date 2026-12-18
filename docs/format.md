@@ -23,6 +23,15 @@ Following lines:
   - `code` and `data` must be strings.
 - Unknown event codes are preserved. Parsing errors include a 1-based line number.
 
+Truncated tails from a crash or killed process are recovered on load:
+
+- Trailing NUL bytes are stripped as truncation residue before the tail line is checked.
+- Errors on the last non-empty line discard that line and anything after it: incomplete JSON, invalid field types or lengths, non-negative interval violations, backward timestamps, incomplete UTF-8, and a trailing `#` comment without a line ending. The incomplete comment is not kept in `trailing_comments`; earlier valid events and comments are kept.
+- Trailing blank lines are ignored normally.
+- Corruption in the middle of a file (an invalid line followed by another non-empty line) is never skipped; loading fails with `line N: ...`.
+- The header is not recoverable: a missing header, non-object JSON, `version` other than 3, or invalid `term.cols`/`term.rows` still fails.
+- Recovery only applies while loading. The source file is not rewritten until an explicit save (`:w` / `:wq`).
+
 ## Events
 
 | Code | Meaning | Playback effect |

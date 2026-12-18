@@ -94,7 +94,7 @@ impl App {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             message: None,
-            status_message: None,
+            status_message: cast.recovered.as_ref().map(|r| r.message()),
             prefs,
             change_times_cache: None,
             exit: false,

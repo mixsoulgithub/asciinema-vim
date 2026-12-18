@@ -4,6 +4,7 @@ mod changes;
 mod complete;
 mod config;
 mod cut;
+mod media;
 mod prompt;
 mod render;
 mod replay;
@@ -79,10 +80,16 @@ fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
 
 fn run() -> Result<(), String> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        raw_args.first().map(String::as_str),
+        Some("screenshot") | Some("video") | Some("doctor")
+    ) {
+        return media::run(&raw_args);
+    }
     let cli = config::parse_cli(&raw_args)?;
     if cli.help {
         println!(
-            "usage: asciinema-vim [flags] <file.cast>\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
+            "usage: asciinema-vim [flags] <file.cast>\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim doctor [--json]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
         );
         return Ok(());
     }

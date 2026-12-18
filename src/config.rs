@@ -81,6 +81,15 @@ pub fn parse_bool(value: &str) -> Result<bool, String> {
 }
 
 pub fn parse_duration_ms(input: &str) -> Result<i64, String> {
+    let ms = parse_duration_ms_nonneg(input)?;
+    if ms < 1 {
+        return Err("duration rounds to 0ms (minimum 1ms)".to_string());
+    }
+    Ok(ms)
+}
+
+// 媒体导出允许 0ms 时间点，配置项仍走 parse_duration_ms 的最小 1ms 约束。
+pub fn parse_duration_ms_nonneg(input: &str) -> Result<i64, String> {
     let s = input.trim();
     if s.is_empty() {
         return Err("empty duration".to_string());
@@ -90,7 +99,7 @@ pub fn parse_duration_ms(input: &str) -> Result<i64, String> {
         let seconds: f64 = s
             .parse()
             .map_err(|_| format!("invalid duration {:?}", input))?;
-        return finalize_duration_ms(seconds * 1000.0);
+        return finalize_duration_ms_nonneg(seconds * 1000.0);
     }
 
     let bytes = s.as_bytes();
@@ -127,17 +136,14 @@ pub fn parse_duration_ms(input: &str) -> Result<i64, String> {
     if parts == 0 {
         return Err(format!("invalid duration {:?}", input));
     }
-    finalize_duration_ms(total_ms)
+    finalize_duration_ms_nonneg(total_ms)
 }
 
-fn finalize_duration_ms(ms: f64) -> Result<i64, String> {
+fn finalize_duration_ms_nonneg(ms: f64) -> Result<i64, String> {
     if !ms.is_finite() || ms < 0.0 {
         return Err("duration must be non-negative".to_string());
     }
     let rounded = ms.round();
-    if rounded < 1.0 {
-        return Err("duration rounds to 0ms (minimum 1ms)".to_string());
-    }
     if rounded > i64::MAX as f64 {
         return Err("duration too large".to_string());
     }
