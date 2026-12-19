@@ -27,6 +27,23 @@ impl Default for GridCell {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarCell {
+    Kept,
+    Gap,
+    Visual,
+    Marker,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BarSpan {
+    start_ms: i64,
+    end_ms: i64,
+    col: usize,
+    cols: usize,
+    kind: BarCell,
+}
+
 struct Layout {
     host_cols: usize,
     host_rows: usize,
@@ -40,6 +57,7 @@ pub struct Renderer {
     prev_rows: usize,
     prev_layout: Option<Layout>,
     prev_bottom: Option<String>,
+    prev_timeline: Vec<BarCell>,
     prev_cursor: Option<(usize, usize)>,
 }
 
@@ -51,6 +69,7 @@ impl Renderer {
             prev_rows: 0,
             prev_layout: None,
             prev_bottom: None,
+            prev_timeline: Vec::new(),
             prev_cursor: None,
         }
     }
@@ -66,6 +85,7 @@ impl Renderer {
         gap_label: &str,
         current_ms: i64,
         total_ms: i64,
+        gaps: &[(i64, i64)],
         command: Option<&str>,
         search: Option<&str>,
         search_info: Option<(Option<usize>, usize)>,
@@ -94,6 +114,7 @@ impl Renderer {
             self.prev_cols = 0;
             self.prev_rows = 0;
             self.prev_bottom = None;
+            self.prev_timeline.clear();
             self.prev_cursor = None;
             self.prev_layout = Some(Layout {
                 host_cols,
@@ -103,10 +124,15 @@ impl Renderer {
             });
         }
 
-        let bottom_row = host_rows.saturating_sub(1);
-        let area_rows = vt_rows.min(bottom_row);
+        let (bottom_row, timeline_row, canvas_rows, area_rows) = if host_rows >= 3 {
+            let bottom = host_rows - 2;
+            let canvas = host_rows - 2;
+            (bottom, Some(host_rows - 1), canvas, vt_rows.min(canvas))
+        } else {
+            let bottom = host_rows.saturating_sub(1);
+            (bottom, None, bottom, vt_rows.min(bottom))
+        };
         let area_cols = vt_cols.min(host_cols);
-        let canvas_rows = bottom_row;
         let canvas_cols = host_cols;
 
         let mut new_grid = vec![GridCell::default(); canvas_cols * canvas_rows];
@@ -265,6 +291,48 @@ impl Renderer {
             self.prev_bottom = Some(bottom);
         }
 
+        if let Some(row) = timeline_row {
+            let cells = timeline_bar_cells(
+                host_cols,
+                total_ms,
+                gaps,
+                visual.map(|(start_ms, end_ms, _)| (start_ms, end_ms)),
+                current_ms,
+            );
+            if self.prev_timeline.len() != host_cols || layout_changed {
+                self.prev_timeline = vec![BarCell::Kept; host_cols];
+            }
+            let mut col = 0usize;
+            let mut wrote_bar = false;
+            while col < host_cols {
+                if self.prev_timeline.get(col) == Some(&cells[col]) {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                let kind = cells[col];
+                let mut end = col + 1;
+                while end < host_cols
+                    && self.prev_timeline.get(end) != Some(&cells[end])
+                    && cells[end] == kind
+                {
+                    end += 1;
+                }
+                queue!(out, MoveTo(start as u16, row as u16), Print(bar_sgr(kind)))?;
+                for _ in start..end {
+                    queue!(out, Print(' '))?;
+                }
+                wrote_bar = true;
+                col = end;
+            }
+            if wrote_bar {
+                queue!(out, Print("\x1b[0m"))?;
+            }
+            self.prev_timeline = cells;
+        } else {
+            self.prev_timeline.clear();
+        }
+
         // 录制光标仅在可见、落在裁剪区域内且未被浮层覆盖时显示
         let cursor = vt.cursor();
         let covered = popup_range
@@ -358,6 +426,203 @@ fn push_color(params: &mut Vec<String>, color: Color, fg: bool) {
             params.push(rgb.b.to_string());
         }
     }
+}
+
+fn bar_sgr(kind: BarCell) -> &'static str {
+    match kind {
+        BarCell::Kept => "\x1b[0m",
+        BarCell::Gap => "\x1b[0;48;5;52m",
+        BarCell::Visual => "\x1b[0;48;5;62m",
+        BarCell::Marker => "\x1b[0;7m",
+    }
+}
+
+fn linear_col(t_ms: i64, total_ms: i64, width: usize) -> usize {
+    if width == 0 || total_ms <= 0 {
+        return 0;
+    }
+    let t = t_ms.clamp(0, total_ms) as i128;
+    (((t * width as i128) / total_ms as i128) as usize).min(width - 1)
+}
+
+fn timeline_bar_cells(
+    width: usize,
+    total_ms: i64,
+    gaps: &[(i64, i64)],
+    visual: Option<(i64, i64)>,
+    current_ms: i64,
+) -> Vec<BarCell> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let total = total_ms.max(0);
+    if total == 0 {
+        let mut cells = vec![BarCell::Kept; width];
+        if visual.is_some() {
+            cells[0] = BarCell::Visual;
+        }
+        cells[0] = BarCell::Marker;
+        return cells;
+    }
+
+    let gap_total: i64 = gaps
+        .iter()
+        .map(|&(a, b)| (b - a).max(0))
+        .fold(0i64, i64::saturating_add);
+    let kept_total = total.saturating_sub(gap_total);
+    let degraded =
+        gaps.len() > width / 2 || gaps.len() >= width || kept_total == 0;
+    let (mut cells, spans) = if degraded {
+        (degraded_bar_cells(width, total, gaps), None)
+    } else {
+        let (cells, spans) = piecewise_bar_cells(width, total, gaps, kept_total);
+        (cells, Some(spans))
+    };
+    let map_time = |t_ms: i64| -> usize {
+        match &spans {
+            Some(spans) => map_piecewise_col(t_ms, total, width, spans),
+            None => linear_col(t_ms, total, width),
+        }
+    };
+
+    if let Some((start_ms, end_ms)) = visual {
+        let c0 = map_time(start_ms);
+        let c1 = map_time(end_ms);
+        let (lo, hi) = if c0 <= c1 { (c0, c1) } else { (c1, c0) };
+        for cell in &mut cells[lo..=hi] {
+            *cell = BarCell::Visual;
+        }
+    }
+
+    let marker = map_time(current_ms);
+    cells[marker] = BarCell::Marker;
+    cells
+}
+
+fn degraded_bar_cells(width: usize, total_ms: i64, gaps: &[(i64, i64)]) -> Vec<BarCell> {
+    let mut cells = vec![BarCell::Kept; width];
+    let total = total_ms as i128;
+    let width_i = width as i128;
+    for col in 0..width {
+        let col_start = col as i128 * total;
+        let col_end = (col + 1) as i128 * total;
+        for &(a, b) in gaps {
+            let ga = a.clamp(0, total_ms) as i128 * width_i;
+            let gb = b.clamp(0, total_ms) as i128 * width_i;
+            if ga < col_end && gb > col_start {
+                cells[col] = BarCell::Gap;
+                break;
+            }
+        }
+    }
+    for &(a, _) in gaps {
+        cells[linear_col(a, total_ms, width)] = BarCell::Gap;
+    }
+    cells
+}
+
+fn piecewise_bar_cells(
+    width: usize,
+    total_ms: i64,
+    gaps: &[(i64, i64)],
+    kept_total: i64,
+) -> (Vec<BarCell>, Vec<BarSpan>) {
+    let mut cells = vec![BarCell::Kept; width];
+    let mut kept: Vec<(i64, i64)> = Vec::with_capacity(gaps.len() + 1);
+    let mut prev = 0i64;
+    for &(raw_a, raw_b) in gaps {
+        let a = raw_a.clamp(0, total_ms);
+        let b = raw_b.clamp(0, total_ms);
+        if prev < a {
+            kept.push((prev, a));
+        }
+        prev = prev.max(b);
+    }
+    if prev < total_ms {
+        kept.push((prev, total_ms));
+    }
+
+    let remaining = width - gaps.len();
+    let mut allocs = vec![0usize; kept.len()];
+    let mut remainders: Vec<(i128, usize)> = Vec::with_capacity(kept.len());
+    for (index, &(a, b)) in kept.iter().enumerate() {
+        let num = (b - a) as i128 * remaining as i128;
+        let den = kept_total as i128;
+        allocs[index] = (num / den) as usize;
+        remainders.push((num % den, index));
+    }
+    let mut extra = remaining - allocs.iter().sum::<usize>();
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut idx = 0usize;
+    while extra > 0 && !remainders.is_empty() {
+        allocs[remainders[idx % remainders.len()].1] += 1;
+        extra -= 1;
+        idx += 1;
+    }
+
+    let mut spans = Vec::with_capacity(kept.len() + gaps.len());
+    let mut col_cursor = 0usize;
+    let mut kept_idx = 0usize;
+    let mut prev = 0i64;
+    for &(raw_a, raw_b) in gaps {
+        let a = raw_a.clamp(0, total_ms);
+        let b = raw_b.clamp(0, total_ms);
+        if prev < a {
+            let cols = allocs[kept_idx];
+            kept_idx += 1;
+            spans.push(BarSpan {
+                start_ms: prev,
+                end_ms: a,
+                col: col_cursor,
+                cols,
+                kind: BarCell::Kept,
+            });
+            col_cursor += cols;
+        }
+        if a < b {
+            spans.push(BarSpan {
+                start_ms: a,
+                end_ms: b,
+                col: col_cursor,
+                cols: 1,
+                kind: BarCell::Gap,
+            });
+            cells[col_cursor] = BarCell::Gap;
+            col_cursor += 1;
+        }
+        prev = prev.max(b);
+    }
+    if prev < total_ms {
+        let cols = allocs[kept_idx];
+        spans.push(BarSpan {
+            start_ms: prev,
+            end_ms: total_ms,
+            col: col_cursor,
+            cols,
+            kind: BarCell::Kept,
+        });
+        col_cursor += cols;
+    }
+    debug_assert_eq!(col_cursor, width);
+    (cells, spans)
+}
+
+fn map_piecewise_col(t_ms: i64, total_ms: i64, width: usize, spans: &[BarSpan]) -> usize {
+    let t = t_ms.clamp(0, total_ms);
+    if t >= total_ms {
+        return width - 1;
+    }
+    for span in spans {
+        if t >= span.start_ms && t < span.end_ms {
+            if span.kind == BarCell::Gap || span.cols == 0 {
+                return span.col.min(width - 1);
+            }
+            let dur = (span.end_ms - span.start_ms) as i128;
+            let offset = ((t - span.start_ms) as i128 * span.cols as i128 / dur) as usize;
+            return (span.col + offset).min(span.col + span.cols - 1).min(width - 1);
+        }
+    }
+    width - 1
 }
 
 fn format_bottom_line(
@@ -654,6 +919,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -688,6 +954,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -717,6 +984,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -744,6 +1012,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -779,6 +1048,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -810,6 +1080,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -853,6 +1124,7 @@ mod tests {
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -898,11 +1170,12 @@ mod tests {
                 &mut out,
                 &vt,
                 12,
-                4,
+                5,
                 Path::new("x.cast"),
                 "1s",
                 0,
                 1000,
+                &[],
                 None,
                 None,
                 None,
@@ -921,5 +1194,351 @@ mod tests {
         }
         assert_eq!(renderer.prev_grid[row2].ch, 'p');
         assert_eq!(vt.dump(), dump_before);
+    }
+
+    #[test]
+    fn timeline_bar_piecewise_mapping_keeps_tiny_gap_visible() {
+        let cells = timeline_bar_cells(10, 1000, &[(500, 501)], None, 0);
+        assert_eq!(cells.len(), 10);
+        assert_eq!(cells[0], BarCell::Marker);
+        assert!(cells[1..=4].iter().all(|&c| c == BarCell::Kept));
+        assert_eq!(cells[5], BarCell::Gap);
+        assert!(cells[6..].iter().all(|&c| c == BarCell::Kept));
+
+        // marker 与 gap 使用同一映射并覆盖 gap
+        let cells = timeline_bar_cells(10, 1000, &[(500, 501)], None, 500);
+        assert_eq!(cells[5], BarCell::Marker);
+        let cells = timeline_bar_cells(10, 1000, &[(500, 501)], None, 1000);
+        assert_eq!(cells[5], BarCell::Gap);
+        assert_eq!(cells[9], BarCell::Marker);
+    }
+
+    #[test]
+    fn timeline_bar_multiple_gaps_allocate_all_columns() {
+        let gaps = [(100, 200), (500, 520), (900, 950)];
+        let cells = timeline_bar_cells(12, 1000, &gaps, None, 1000);
+        assert_eq!(cells.len(), 12);
+        assert_eq!(cells[1], BarCell::Gap);
+        assert_eq!(cells[5], BarCell::Gap);
+        assert_eq!(cells[10], BarCell::Gap);
+        assert_eq!(cells[11], BarCell::Marker);
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|&&c| c == BarCell::Gap)
+                .count(),
+            3
+        );
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|&&c| c == BarCell::Kept)
+                .count(),
+            8
+        );
+    }
+
+    #[test]
+    fn timeline_bar_degrades_and_pins_gap_starts() {
+        // gaps.len() > W / 2 时线性铺满,并 pin 每个 gap 起点
+        let gaps = [(0, 10), (100, 110), (200, 210), (300, 310)];
+        let cells = timeline_bar_cells(6, 600, &gaps, None, 600);
+        for col in 0..4 {
+            assert_eq!(cells[col], BarCell::Gap, "col {}", col);
+        }
+        assert_eq!(cells[4], BarCell::Kept);
+        assert_eq!(cells[5], BarCell::Marker);
+
+        // gaps.len() >= W 同样降级,不 panic
+        let gaps = [(0, 100), (200, 300), (400, 500), (600, 700)];
+        let cells = timeline_bar_cells(4, 1000, &gaps, None, 1000);
+        assert_eq!(cells.len(), 4);
+        assert_eq!(cells[0], BarCell::Gap);
+        assert_eq!(cells[1], BarCell::Gap);
+        assert_eq!(cells[2], BarCell::Gap);
+        assert_eq!(cells[3], BarCell::Marker);
+    }
+
+    #[test]
+    fn timeline_bar_visual_priority_and_edges() {
+        // 起止同列仍高亮
+        let cells = timeline_bar_cells(10, 1000, &[], Some((100, 101)), 500);
+        assert_eq!(cells[1], BarCell::Visual);
+        assert_eq!(cells[5], BarCell::Marker);
+        assert_eq!(cells.iter().filter(|&&c| c == BarCell::Visual).count(), 1);
+
+        // visual 覆盖 gap,marker 再覆盖 visual
+        let gaps = [(400, 500)];
+        let cells = timeline_bar_cells(10, 1000, &gaps, Some((400, 450)), 1000);
+        assert_eq!(cells[4], BarCell::Visual);
+        assert_eq!(cells[9], BarCell::Marker);
+        let cells = timeline_bar_cells(10, 1000, &gaps, Some((400, 450)), 450);
+        assert_eq!(cells[4], BarCell::Marker);
+
+        // 空 gaps / 全 gap / total=0 / width=0
+        let cells = timeline_bar_cells(5, 1000, &[], None, 500);
+        assert_eq!(cells.iter().filter(|&&c| c == BarCell::Kept).count(), 4);
+        assert_eq!(cells[2], BarCell::Marker);
+        let cells = timeline_bar_cells(5, 1000, &[(0, 1000)], None, 500);
+        assert_eq!(cells[2], BarCell::Marker);
+        assert!(cells
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| i == 2 || c == BarCell::Gap));
+        let cells = timeline_bar_cells(5, 0, &[], None, 0);
+        assert_eq!(cells[0], BarCell::Marker);
+        assert!(cells[1..].iter().all(|&c| c == BarCell::Kept));
+        assert!(timeline_bar_cells(0, 1000, &[], None, 0).is_empty());
+    }
+
+    fn render_args_ready() -> (Vt, Vec<u8>) {
+        let mut vt = Vt::builder()
+            .size(6, 4)
+            .scrollback_limit(0)
+            .build();
+        vt.feed_str("A\r\nB\r\nC\r\nD");
+        (vt, Vec::new())
+    }
+
+    #[test]
+    fn layout_with_timeline_bar_and_small_rows() {
+        let (vt, mut out) = render_args_ready();
+        let mut renderer = Renderer::new();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                3,
+                Path::new("x.cast"),
+                "1s",
+                1000,
+                1000,
+                &[(0, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert_eq!(renderer.prev_timeline.len(), 6);
+        assert_eq!(renderer.prev_timeline[0], BarCell::Gap);
+        assert_eq!(renderer.prev_timeline[5], BarCell::Marker);
+        assert!(rendered.contains("48;5;52"));
+        assert!(rendered.contains("x.cast"));
+        assert!(rendered.contains("A"));
+        assert!(!rendered.contains('B'));
+
+        // host_rows=2 退回单底栏,无 timeline bar
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                2,
+                Path::new("x.cast"),
+                "1s",
+                1000,
+                1000,
+                &[(0, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(renderer.prev_timeline.is_empty());
+        assert!(String::from_utf8_lossy(&out).contains("x.cast"));
+
+        // host_rows=1 只有底栏
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                1,
+                Path::new("x.cast"),
+                "1s",
+                1000,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(renderer.prev_timeline.is_empty());
+        assert!(String::from_utf8_lossy(&out).contains("x.cast"));
+    }
+
+    #[test]
+    fn popup_stays_above_timeline_bar_and_diff_is_incremental() {
+        let (vt, mut out) = render_args_ready();
+        let mut renderer = Renderer::new();
+        let popup = vec![PopupLine {
+            text: "popup".to_string(),
+            selected: true,
+        }];
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[(400, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+                None,
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("popup"));
+        assert!(rendered.contains("48;5;52"));
+        assert_eq!(renderer.prev_grid.len(), 6 * 2);
+        assert_eq!(renderer.prev_timeline.len(), 6);
+
+        // 相同输入不重绘整行
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[(400, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+                None,
+            )
+            .unwrap();
+        assert!(out.is_empty(), "unexpected redraw: {:?}", String::from_utf8_lossy(&out));
+
+        // 只移动 marker 时不重写未变化的 gap 颜色
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                250,
+                1000,
+                &[(400, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+                None,
+            )
+            .unwrap();
+        let ticked = String::from_utf8_lossy(&out);
+        assert!(!ticked.contains("48;5;52"));
+        assert!(ticked.contains("7m"));
+    }
+
+    #[test]
+    fn canvas_height_follows_timeline_bar_presence() {
+        let (vt, mut out) = render_args_ready();
+        let mut renderer = Renderer::new();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains('A'));
+        assert!(rendered.contains('B'));
+        assert!(!rendered.contains('C'));
+        assert!(!rendered.contains('D'));
+
+        // host_rows=5: canvas 3 行,第 3 行进入录制区
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt,
+                6,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains('C'));
+        assert!(!rendered.contains('D'));
     }
 }

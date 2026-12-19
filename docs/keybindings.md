@@ -15,7 +15,8 @@ Normal and Visual keys share one verb registry:
 | `gap-down` | `j` | `j` | Move gap down `count` ladder steps |
 | `play-toggle` | `Space` | | Ignore count |
 | `visual-toggle` | `v` | `v` / `Esc` | Ignore count |
-| `cut-selection` | | `d` | Ignore count |
+| `delete-selection` | | `d` | Ignore count |
+| `cut-selection` | | `D` | Ignore count |
 | `undo` | `u` | | Repeat up to `count` times |
 | `redo` | `Ctrl+R` | | Repeat up to `count` times |
 | `search-prompt` | `/` | | Ignore count |
@@ -26,7 +27,9 @@ Normal and Visual keys share one verb registry:
 | `goto-end` | `G` | `G` | Ignore count |
 | `goto-percent` | `%` | `%` | Jump to `count%` of total duration (clamped to 100%) |
 
-Normal mode has no `d` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, and `Ctrl+R`. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
+Normal mode has no `d`, `D`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, and `Ctrl+R`. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
+
+In Visual mode, `d` deletes `(start, end]` while preserving the total timeline duration: the deleted range shows a blank default terminal screen, and frames at and after `end` match the original timeline. `D` performs the legacy compressed cut, removing the range and shifting later events earlier. Both exit Visual mode and set `current_ms` to `start`; counts are ignored.
 
 ## Count prefix
 

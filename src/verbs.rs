@@ -9,6 +9,7 @@ pub enum VerbId {
     GapDown,
     PlayToggle,
     VisualToggle,
+    DeleteSelection,
     CutSelection,
     Undo,
     Redo,
@@ -163,15 +164,26 @@ pub const VERBS: &[VerbSpec] = &[
         summary: "Enter or leave visual mode",
     },
     VerbSpec {
-        id: VerbId::CutSelection,
-        name: "cut-selection",
+        id: VerbId::DeleteSelection,
+        name: "delete-selection",
         aliases: &[],
         normal_keys: &[],
         visual_keys: &[Key::Char('d')],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
+        usage: "delete-selection",
+        summary: "Delete the selected time range leaving a blank gap",
+    },
+    VerbSpec {
+        id: VerbId::CutSelection,
+        name: "cut-selection",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[Key::Char('D')],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
         usage: "cut-selection",
-        summary: "Cut the selected time range",
+        summary: "Cut and compress the selected time range",
     },
     VerbSpec {
         id: VerbId::Undo,
@@ -394,9 +406,14 @@ mod tests {
         );
         assert_eq!(
             lookup_key(KeyContext::Visual, Key::Char('d')),
+            Some(VerbId::DeleteSelection)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('D')),
             Some(VerbId::CutSelection)
         );
         assert_eq!(lookup_key(KeyContext::Normal, Key::Char('d')), None);
+        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('D')), None);
         assert_eq!(
             lookup_key(KeyContext::Visual, Key::Char('/')),
             None
@@ -469,6 +486,7 @@ mod tests {
             (VerbId::GapDown, CountMode::Steps),
             (VerbId::PlayToggle, CountMode::Ignore),
             (VerbId::VisualToggle, CountMode::Ignore),
+            (VerbId::DeleteSelection, CountMode::Ignore),
             (VerbId::CutSelection, CountMode::Ignore),
             (VerbId::Undo, CountMode::RepeatTimes),
             (VerbId::Redo, CountMode::RepeatTimes),

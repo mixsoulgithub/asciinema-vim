@@ -41,6 +41,8 @@ When a search has hits, the bar appends `[{index}/{total}]`, or `[-/{total}]` wh
 
 Command mode shows `:` and the input buffer, and the search prompt shows `/` and the input buffer. Temporary errors show `E: <message>` until the next key press.
 
+On terminals at least 3 rows tall, one extra row below the bottom bar shows a color timeline bar for the full recording duration. The default background marks kept time, a dark red cell marks each deleted gap, a blue cell marks the Visual selection, and an inverse cell marks the current time position (marker overrides selection, which overrides gap). Every gap gets at least one column; remaining columns are allocated proportionally to kept segments, with a linear fallback when there are many gaps. When the host has fewer than 3 rows, the timeline bar is hidden and the single bottom bar keeps the last row.
+
 ## Playback
 
 The player starts stopped at `0.000s`; press `Space` to start. Reaching the end pauses at the total duration; pressing `Space` again restarts from zero.
@@ -89,11 +91,15 @@ Count meanings:
 
 ## Editing
 
-Press `v` while paused (or playing, which pauses first) to enter visual mode. The anchor is the current time; `h`/`l` move the cursor endpoint by the gap (multiplied by count), and `w`/`b`/`e` move it by frames while keeping the anchor fixed. Press `d` to cut the selected range `(start, end]`; count is ignored for `d`.
+Press `v` while paused (or playing, which pauses first) to enter visual mode. The anchor is the current time; `h`/`l` move the cursor endpoint by the gap (multiplied by count), and `w`/`b`/`e` move it by frames while keeping the anchor fixed. Count is ignored for both deletion commands.
 
-Cutting removes events in the range, shifts later events earlier, and inserts synthetic resize or restore events at the cut point so the frame after the cut matches the original frame at the end of the selection. Cutting to the end keeps the last `x` event moved to the cut start. `current_ms` becomes `min(start, new total)` and the editor returns to normal mode.
+Press `d` to delete the selected range `(start, end]` while preserving total duration. Events at or before `start` are kept, events in `(start, end]` are removed, a synthetic RIS clear event is inserted at `start` so `[start, end)` renders a blank default terminal screen, and a synthetic restore event (with resize if needed) at `end` restores the original frame at `end`; events after `end` keep their timestamps. Deleting to the end leaves the final screen blank, retains the last `x` event at the total duration when present, and otherwise inserts a no-op marker event so total duration does not shrink. `current_ms` becomes `start`, the editor returns to normal mode, and the deleted range is recorded as a session-only gap for the timeline bar.
 
-`u` undoes cuts and `Ctrl+R` redoes them; both accept counts. Visual and command modes do not bind them.
+Press `D` to cut and compress the selected range `(start, end]`. Cutting removes events in the range, shifts later events earlier, and inserts synthetic resize or restore events at the cut point so the frame after the cut matches the original frame at the end of the selection. Cutting to the end keeps the last `x` event moved to the cut start. `current_ms` becomes `min(start, new total)` and the editor returns to normal mode. Session gaps within the cut range are clipped or dropped, and gaps after `end` shift earlier by the cut duration.
+
+Gap metadata is not written to the cast file: saving records the rendered blank frames through synthetic events, and reopening the file starts with no gap markers on the timeline bar.
+
+`u` undoes deletions and cuts and `Ctrl+R` redoes them, restoring both events and session gaps; both accept counts. Visual and command modes do not bind them.
 
 ## Search
 
@@ -101,7 +107,7 @@ Press `/` in normal mode to enter a literal search pattern. The pattern is case-
 
 `Enter` scans the whole timeline and caches every hit time where the total number of pattern occurrences on the screen increases after all events at that timestamp are applied. In normal mode it jumps to the first hit after the current time. `n` and `N` navigate the cached hit list using the count prefix (default 1); they do not rescan or mutate events. Search pauses playback and does not wrap at either end. A failed search leaves the current frame and time unchanged and shows `E: pattern not found`.
 
-The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`. Visual mode ignores `/`, `n`, and `N`.
+The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a deletion, cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`. Visual mode ignores `/`, `n`, and `N`.
 
 With a remembered pattern, all visible matches on the current frame are highlighted by toggling inverse video while preserving each cell's foreground, background, and other attributes. A match crossing a soft wrap highlights cells on every physical row it covers; highlighting does not change the virtual terminal state or the cast. Matches that have scrolled off screen are only reflected in the bottom bar hit count. The `screenshot` and `video` export subcommands do not apply search highlighting.
 
@@ -129,7 +135,7 @@ Press `:` from normal mode. The command line accepts ASCII visible characters on
 
 Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
 
-Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `cut-selection`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
+Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
 
 Config file discovery and CLI options are documented in [config.md](config.md).
 

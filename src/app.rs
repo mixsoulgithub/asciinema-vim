@@ -31,6 +31,7 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub struct UndoState {
     pub events: Vec<Event>,
+    pub gaps: Vec<(i64, i64)>,
 }
 
 struct SearchState {
@@ -57,6 +58,8 @@ pub struct App {
     pub visual_anchor_ms: i64,
     pub cursor_ms: i64,
     pub replay: Replay,
+    // 会话级留黑区间 [start, end),仅用于时间线 bar,不写入 cast
+    pub gaps: Vec<(i64, i64)>,
     pub undo_stack: Vec<UndoState>,
     pub redo_stack: Vec<UndoState>,
     // 底栏临时消息,下一次按键后清除
@@ -96,6 +99,7 @@ impl App {
             visual_anchor_ms: 0,
             cursor_ms: 0,
             replay: Replay::new(cast),
+            gaps: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             message: None,
@@ -145,6 +149,51 @@ impl App {
         Ok(())
     }
 
+    fn apply_edit(
+        &mut self,
+        cast: &mut Cast,
+        s: i64,
+        new_events: Vec<Event>,
+        new_gaps: Vec<(i64, i64)>,
+    ) -> Result<(), String> {
+        let old_events = std::mem::replace(&mut cast.events, new_events);
+        let old_gaps = std::mem::replace(&mut self.gaps, new_gaps);
+        self.undo_stack.push(UndoState {
+            events: old_events,
+            gaps: old_gaps,
+        });
+        self.redo_stack.clear();
+
+        self.total_ms = cast.total_ms();
+        self.current_ms = s.clamp(0, self.total_ms);
+        self.mode = Mode::Normal;
+        self.search_state = None;
+        self.invalidate_timeline();
+        self.cache_allowed = false;
+        self.replay.reset(&cast.header);
+        self.replay
+            .seek(&cast.events, &cast.header, self.current_ms)?;
+        Ok(())
+    }
+
+    fn delete_gap(&mut self, cast: &mut Cast) -> Result<(), String> {
+        let s = self.visual_anchor_ms.min(self.cursor_ms);
+        let e = self.visual_anchor_ms.max(self.cursor_ms);
+        if s == e {
+            // 空选区不改变任何内容,保持 visual 模式
+            return Ok(());
+        }
+
+        let index = self.ensure_index(cast)?;
+        let state_s = cut::frame_state_with_index(cast, s, Some(&index))?;
+        let state_e = cut::frame_state_with_index(cast, e, Some(&index))?;
+        let new_events = cut::compute_gap_delete_events(cast, s, e, &state_s, &state_e);
+        let mut new_gaps = self.gaps.clone();
+        new_gaps.push((s, e));
+        normalize_gaps(&mut new_gaps, cast.total_ms());
+        self.apply_edit(cast, s, new_events, new_gaps)
+    }
+
     fn cut(&mut self, cast: &mut Cast) -> Result<(), String> {
         let s = self.visual_anchor_ms.min(self.cursor_ms);
         let e = self.visual_anchor_ms.max(self.cursor_ms);
@@ -158,21 +207,9 @@ impl App {
         let state_s = cut::frame_state_with_index(cast, s, Some(&index))?;
         let state_e = cut::frame_state_with_index(cast, e, Some(&index))?;
         let new_events = cut::compute_cut_events(cast, s, e, &state_s, &state_e);
-        let old_events = std::mem::replace(&mut cast.events, new_events);
-
-        self.undo_stack.push(UndoState { events: old_events });
-        self.redo_stack.clear();
-
-        self.total_ms = cast.total_ms();
-        self.current_ms = s.min(self.total_ms);
-        self.mode = Mode::Normal;
-        self.search_state = None;
-        self.invalidate_timeline();
-        self.cache_allowed = false;
-        self.replay.reset(&cast.header);
-        self.replay
-            .seek(&cast.events, &cast.header, self.current_ms)?;
-        Ok(())
+        let new_total = new_events.last().map(|ev| ev.t_ms).unwrap_or(0);
+        let new_gaps = cut_gaps(&self.gaps, s, e, new_total);
+        self.apply_edit(cast, s, new_events, new_gaps)
     }
 
     fn finish_history_change(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
@@ -193,8 +230,12 @@ impl App {
 
     fn undo(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         if let Some(state) = self.undo_stack.pop() {
-            let current = std::mem::replace(&mut cast.events, state.events);
-            self.redo_stack.push(UndoState { events: current });
+            let current_events = std::mem::replace(&mut cast.events, state.events);
+            let current_gaps = std::mem::replace(&mut self.gaps, state.gaps);
+            self.redo_stack.push(UndoState {
+                events: current_events,
+                gaps: current_gaps,
+            });
             self.finish_history_change(cast, now)?;
         }
         Ok(())
@@ -202,8 +243,12 @@ impl App {
 
     fn redo(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         if let Some(state) = self.redo_stack.pop() {
-            let current = std::mem::replace(&mut cast.events, state.events);
-            self.undo_stack.push(UndoState { events: current });
+            let current_events = std::mem::replace(&mut cast.events, state.events);
+            let current_gaps = std::mem::replace(&mut self.gaps, state.gaps);
+            self.undo_stack.push(UndoState {
+                events: current_events,
+                gaps: current_gaps,
+            });
             self.finish_history_change(cast, now)?;
         }
         Ok(())
@@ -437,6 +482,9 @@ impl App {
                     self.cursor_ms = self.current_ms;
                     self.mode = Mode::Visual;
                 }
+            }
+            VerbId::DeleteSelection => {
+                self.delete_gap(cast)?;
             }
             VerbId::CutSelection => {
                 self.cut(cast)?;
@@ -742,6 +790,51 @@ impl App {
             None
         }
     }
+}
+
+fn normalize_gaps(gaps: &mut Vec<(i64, i64)>, total_ms: i64) {
+    let total = total_ms.max(0);
+    if total == 0 {
+        gaps.clear();
+        return;
+    }
+    let mut normalized: Vec<(i64, i64)> = gaps
+        .iter()
+        .filter_map(|&(a, b)| {
+            let a = a.clamp(0, total);
+            let b = b.clamp(0, total);
+            (a < b).then_some((a, b))
+        })
+        .collect();
+    normalized.sort_unstable_by_key(|&(a, b)| (a, b));
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(normalized.len());
+    for (a, b) in normalized {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    *gaps = merged;
+}
+
+fn cut_gaps(gaps: &[(i64, i64)], s: i64, e: i64, new_total_ms: i64) -> Vec<(i64, i64)> {
+    let duration = e - s;
+    let mut out = Vec::new();
+    for &(a, b) in gaps {
+        let left_end = b.min(s);
+        if a < left_end {
+            out.push((a, left_end));
+        }
+        let right_start = a.max(e);
+        if right_start < b {
+            out.push((right_start - duration, b - duration));
+        }
+    }
+    normalize_gaps(&mut out, new_total_ms);
+    out
 }
 
 fn prompt_key(code: KeyCodeLike) -> PromptKey {
@@ -1075,7 +1168,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.visual_range(), Some((1000, 2000, 2000)));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
 
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.total_ms, 1000);
@@ -1115,12 +1208,152 @@ mod tests {
         let mut app = App::new(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
 
         assert_eq!(app.mode, Mode::Visual);
         assert_eq!(cast.events, original_events);
         assert_eq!(app.total_ms, 2000);
         assert!(app.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn gap_delete_keeps_duration_and_gaps_with_undo_redo() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.current_ms, 500);
+        assert!(app.timeline_index.is_some());
+        app.search_state = Some(SearchState { hits: vec![500] });
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.visual_range(), Some((500, 1000, 1000)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 500);
+        assert_eq!(app.gaps, vec![(500, 1000)]);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.redo_stack.is_empty());
+        assert!(app.timeline_index.is_none());
+        assert!(app.search_state.is_none());
+        assert!(!app.cache_allowed);
+        let gap_events = cast.events.clone();
+        assert_ne!(gap_events, original_events);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, original_events);
+        assert!(app.gaps.is_empty());
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 500);
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(app.redo_stack.len(), 1);
+
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, gap_events);
+        assert_eq!(app.gaps, vec![(500, 1000)]);
+        assert_eq!(app.total_ms, 2000);
+    }
+
+    #[test]
+    fn gap_delete_empty_selection_is_noop() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(cast.events, original_events);
+        assert!(app.gaps.is_empty());
+        assert_eq!(app.total_ms, 2000);
+        assert!(app.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn gap_delete_merges_adjacent_gaps() {
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.gaps, vec![(500, 1000)]);
+        assert_eq!(app.current_ms, 500);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.current_ms, 0);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.visual_range(), Some((0, 500, 500)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.gaps, vec![(0, 1000)]);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 0);
+    }
+
+    #[test]
+    fn compressed_cut_transforms_gaps() {
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        app.gaps = vec![(100, 300), (500, 700), (900, 1100), (1800, 1900)];
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.current_ms, 500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.visual_range(), Some((500, 1000, 1000)));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.total_ms, 1500);
+        assert_eq!(app.current_ms, 500);
+        assert_eq!(app.gaps, vec![(100, 300), (500, 600), (1300, 1400)]);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(
+            app.gaps,
+            vec![(100, 300), (500, 700), (900, 1100), (1800, 1900)]
+        );
+        assert_eq!(app.total_ms, 2000);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(app.gaps, vec![(100, 300), (500, 600), (1300, 1400)]);
+    }
+
+    #[test]
+    fn gap_delete_save_reloads_frames_without_gap_metadata() {
+        let path = temp_path("gap_save.cast");
+        let initial = timeline_cast();
+        std::fs::write(&path, initial.to_v3_string().unwrap()).unwrap();
+        let mut cast = Cast::load(&path).unwrap();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.gaps, vec![(500, 1000)]);
+        run_command(&mut app, &mut cast, "write");
+
+        let saved_events = cast.events.clone();
+        let reloaded = Cast::load(&path).unwrap();
+        assert_eq!(reloaded.events, saved_events);
+        let reloaded_app = App::new(&reloaded);
+        assert!(reloaded_app.gaps.is_empty());
+
+        let mut reloaded_replay = Replay::new(&reloaded);
+        reloaded_replay
+            .seek(&reloaded.events, &reloaded.header, 500)
+            .unwrap();
+        assert_eq!(reloaded_replay.vt.dump(), app.replay.vt.dump());
+        let mut original_replay = Replay::new(&initial);
+        original_replay
+            .seek(&initial.events, &initial.header, 1000)
+            .unwrap();
+        let mut restored_replay = Replay::new(&reloaded);
+        restored_replay
+            .seek(&reloaded.events, &reloaded.header, 1000)
+            .unwrap();
+        assert_eq!(restored_replay.vt.dump(), original_replay.vt.dump());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1155,7 +1388,7 @@ mod tests {
 
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert_eq!(app.total_ms, 1000);
         assert!(app.timeline_index.is_none());
 
@@ -1243,7 +1476,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert_eq!(app.total_ms, 1000);
 
         // :w 保存
@@ -1309,7 +1542,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         press(&mut app, &mut cast, KeyCodeLike::Char(':'));
         press(&mut app, &mut cast, KeyCodeLike::Char('q'));
         let action = press(&mut app, &mut cast, KeyCodeLike::Enter);
@@ -1487,7 +1720,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert_eq!(app.total_ms, 0);
 
         type_pattern(&mut app, &mut cast, "needle");
@@ -1551,7 +1784,7 @@ mod tests {
         // cut 清空命中缓存但保留 last_pattern,高亮仍按当前帧计算
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert!(app.search_state.is_none());
         assert_eq!(app.current_ms, 1000);
         let masks =
@@ -1812,7 +2045,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.visual_range(), Some((0, 1000, 1000)));
         press(&mut app, &mut cast, KeyCodeLike::Char('5'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert_eq!(app.pending_count, 0);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.undo_stack.len(), 1);
@@ -1860,12 +2093,12 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         let first_cut_events = cast.events.clone();
         press(&mut app, &mut cast, KeyCodeLike::Char('h'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         let second_cut_events = cast.events.clone();
         assert_eq!(app.undo_stack.len(), 2);
 
@@ -1967,7 +2200,14 @@ mod tests {
             );
             assert_eq!(app.mode, Mode::Normal);
         }
-        for unknown in ["play-toggle", "visual-toggle", "cut-selection", "search-prompt", "bad"] {
+        for unknown in [
+            "play-toggle",
+            "visual-toggle",
+            "delete-selection",
+            "cut-selection",
+            "search-prompt",
+            "bad",
+        ] {
             let mut app = App::new(&cast);
             run_command(&mut app, &mut cast, unknown);
             assert_eq!(
@@ -2012,11 +2252,11 @@ mod tests {
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('l'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('v'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('l'));
-        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('d'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('D'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('h'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('v'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('l'));
-        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('d'));
+        press(&mut key_app, &mut key_cast, KeyCodeLike::Char('D'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('2'));
         press(&mut key_app, &mut key_cast, KeyCodeLike::Char('u'));
 
@@ -2024,11 +2264,11 @@ mod tests {
         press(&mut cmd_app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut cmd_app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut cmd_app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('D'));
         press(&mut cmd_app, &mut cast, KeyCodeLike::Char('h'));
         press(&mut cmd_app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut cmd_app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut cmd_app, &mut cast, KeyCodeLike::Char('D'));
         run_command(&mut cmd_app, &mut cast, "undo 2");
         assert_eq!(cast.events, key_cast.events);
         assert_eq!(cmd_app.total_ms, key_app.total_ms);
@@ -2286,7 +2526,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('b'));
         assert_eq!(app.cursor_ms, 1000);
         assert_eq!(app.visual_range(), Some((500, 1000, 1000)));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.undo_stack.len(), 1);
         assert_ne!(cast.events, original_events);
@@ -2297,7 +2537,7 @@ mod tests {
         press(&mut cut_app, &mut cut_cast, KeyCodeLike::Char('l'));
         press(&mut cut_app, &mut cut_cast, KeyCodeLike::Char('v'));
         press(&mut cut_app, &mut cut_cast, KeyCodeLike::Char('l'));
-        press(&mut cut_app, &mut cut_cast, KeyCodeLike::Char('d'));
+        press(&mut cut_app, &mut cut_cast, KeyCodeLike::Char('D'));
 
         let mut frame_cast = timeline_cast();
         let mut frame_app = App::new(&frame_cast);
@@ -2306,7 +2546,7 @@ mod tests {
         press(&mut frame_app, &mut frame_cast, KeyCodeLike::Char('v'));
         press(&mut frame_app, &mut frame_cast, KeyCodeLike::Char('w'));
         press(&mut frame_app, &mut frame_cast, KeyCodeLike::Char('w'));
-        press(&mut frame_app, &mut frame_cast, KeyCodeLike::Char('d'));
+        press(&mut frame_app, &mut frame_cast, KeyCodeLike::Char('D'));
         assert_eq!(frame_app.mode, Mode::Normal);
         assert_eq!(frame_app.undo_stack.len(), cut_app.undo_stack.len());
         assert_eq!(frame_app.total_ms, cut_app.total_ms);
@@ -2364,7 +2604,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert!(app.timeline_index.is_none());
         let expected = crate::changes::compute_change_times(&cast.events, &cast.header).unwrap();
         assert_eq!(app.change_times(&cast).unwrap(), expected.as_slice());
@@ -2567,7 +2807,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         let cut_events = cast.events.clone();
 
         run_command(&mut app, &mut cast, "write");

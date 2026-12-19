@@ -188,9 +188,14 @@ fn draw<W: Write>(
     let visual = app.visual_range();
     let message = app.message.as_deref();
     let status = app.status_message.as_deref();
+    let canvas_rows = if host_rows >= 3 {
+        host_rows - 2
+    } else {
+        host_rows.saturating_sub(1)
+    };
     let popup_lines = if app.mode == app::Mode::Command {
         app.completion.as_ref().map(|state| {
-            state.popup_lines((host_rows as usize).saturating_sub(1).min(8))
+            state.popup_lines((canvas_rows as usize).min(8))
         })
     } else {
         None
@@ -204,6 +209,7 @@ fn draw<W: Write>(
         app.gap_label(),
         app.current_ms,
         app.total_ms,
+        &app.gaps,
         command,
         search,
         search_info,

@@ -30,7 +30,8 @@ These verbs have Normal/Visual key bindings but are not accepted as `:` commands
 | --- | --- | --- |
 | `play-toggle` | `Space` / | Play or pause |
 | `visual-toggle` | `v` / `v`, `Esc` | Enter or leave visual mode |
-| `cut-selection` | / `d` | Cut the selected time range |
+| `delete-selection` | / `d` | Delete the selected time range leaving a blank gap |
+| `cut-selection` | / `D` | Cut and compress the selected time range |
 | `search-prompt` | `/` / | Open the search prompt |
 | `command-prompt` | `:` / | Open the command prompt |
 | `goto-start` | `gg` / `gg` | Go to the beginning |
