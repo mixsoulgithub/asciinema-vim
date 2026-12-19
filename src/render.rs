@@ -623,12 +623,12 @@ mod tests {
         let line = format_message_line("save failed: permission denied", 12);
         assert_eq!(line, "E: save fail");
         assert_eq!(
-            format_status_line("smart_seek = off", 80),
-            "smart_seek = off"
+            format_status_line("frame-next = 1000", 80),
+            "frame-next = 1000"
         );
         assert_eq!(
-            format_status_line("smart_seek = on    smart_seek_margin = 0.001s", 14),
-            "smart_seek = o"
+            format_status_line("frame-next = 1000    more text", 14),
+            "frame-next = 1"
         );
     }
 

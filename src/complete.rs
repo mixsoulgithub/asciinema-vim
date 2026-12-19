@@ -465,40 +465,16 @@ mod tests {
     fn set_options_and_values() {
         let config = Config::default();
         let opts = complete_command("set ", &config);
-        assert_eq!(
-            values(&opts),
-            vec!["smart_seek", "smart_seek_margin"]
-        );
-        assert!(opts.append_space);
+        assert!(opts.candidates.is_empty());
         assert!(opts.hint.is_none());
 
         let filtered = complete_command("set smart_", &config);
-        assert_eq!(
-            values(&filtered),
-            vec!["smart_seek", "smart_seek_margin"]
-        );
-        assert_eq!(filtered.replace_start, 4);
-        assert_eq!(filtered.replace_end, 10);
+        assert!(filtered.candidates.is_empty());
+        assert!(filtered.hint.is_none());
 
-        let bools = complete_command("set smart_seek ", &config);
-        assert_eq!(values(&bools), vec!["on", "off"]);
-        assert!(!bools.append_space);
-        assert!(bools
-            .hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("smart_seek = on | off"));
-
-        let filtered_bool = complete_command("set smart_seek o", &config);
-        assert_eq!(values(&filtered_bool), vec!["on", "off"]);
-        assert_eq!(filtered_bool.replace_start, 15);
-
-        let duration = complete_command("set smart_seek_margin ", &config);
-        assert!(duration.candidates.is_empty());
-        assert_eq!(
-            duration.hint.as_deref(),
-            Some("smart_seek_margin = 0.001s  (duration, e.g. 0.001s)")
-        );
+        let unknown = complete_command("set smart_seek ", &config);
+        assert!(unknown.candidates.is_empty());
+        assert!(unknown.hint.is_none());
 
         let verb = complete_command("seek-forward ", &config);
         assert!(verb.candidates.is_empty());
@@ -507,9 +483,16 @@ mod tests {
             Some("seek-forward [count]  Seek forward by count gaps")
         );
 
-        let unknown = complete_command("zzz", &config);
-        assert!(unknown.candidates.is_empty());
-        assert!(unknown.hint.is_none());
+        let frame = complete_command("frame-next ", &config);
+        assert!(frame.candidates.is_empty());
+        assert_eq!(
+            frame.hint.as_deref(),
+            Some("frame-next [count]  Move forward count frames")
+        );
+
+        let zzz = complete_command("zzz", &config);
+        assert!(zzz.candidates.is_empty());
+        assert!(zzz.hint.is_none());
     }
 
     #[test]
@@ -546,21 +529,17 @@ mod tests {
         assert_eq!(buffer, "gap-up ");
 
         // 刷新保留仍匹配的选中项
-        let bools = complete_command("set smart_seek ", &config);
-        let mut state = CompletionState::new(bools);
-        let mut buffer = "set smart_seek ".to_string();
-        state.apply_selected(&mut buffer);
-        assert_eq!(buffer, "set smart_seek on");
+        let verbs = complete_command("se", &config);
+        let mut state = CompletionState::new(verbs);
         state.selected = 1;
-        state.apply_selected(&mut buffer);
-        assert_eq!(buffer, "set smart_seek off");
-        state.refresh(&buffer, &config);
-        assert_eq!(state.selected, 0);
-
-        // 编辑回空前缀候选列表刷新
-        state.refresh("set smart_seek o", &config);
+        state.refresh("se", &config);
         assert_eq!(state.selected, 1);
-        state.refresh("set smart_seek x", &config);
+
+        // 编辑后候选失去匹配时选中项回到第一个
+        state.refresh("search-", &config);
+        assert_eq!(state.selected, 0);
+        state.refresh("zzz", &config);
+        assert!(state.completion.candidates.is_empty());
         assert_eq!(state.selected, 0);
     }
 
@@ -580,13 +559,14 @@ mod tests {
         let lines = state.popup_lines(4);
         assert_eq!(lines.len(), 4);
         assert!(lines.iter().any(|line| line.selected));
-        assert!(lines[3].text.contains("redo"));
+        assert!(lines[2].selected);
+        assert!(lines[2].text.contains("gap-up"));
 
         // 候选列表空时只显示 hint 一行
-        let hint_only = CompletionState::from_buffer("set smart_seek_margin ", &config);
+        let hint_only = CompletionState::from_buffer("seek-forward ", &config);
         let lines = hint_only.popup_lines(8);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].text.contains("duration"));
+        assert!(lines[0].text.contains("count gaps"));
         assert!(hint_only.popup_lines(0).is_empty());
     }
 
@@ -606,10 +586,7 @@ mod tests {
         assert!(candidate.detail.contains("write-quit"));
 
         let opt = complete_command("set smart_seek_margin", &config);
-        let candidate = &opt.candidates[0];
-        assert_eq!(candidate.kind, CandidateKind::Option);
-        assert_eq!(candidate.canonical, "smart_seek_margin");
-        assert!(candidate.detail.contains("0.001s"));
-        assert!(candidate.detail.contains("duration"));
+        assert!(opt.candidates.is_empty());
+        assert!(opt.hint.is_none());
     }
 }

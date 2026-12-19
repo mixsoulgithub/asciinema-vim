@@ -8,6 +8,9 @@ The verb registry in `src/verbs.rs` is the single source for command-line comple
 | --- | --- | --- | --- | --- |
 | `seek-forward` | | `seek-forward [count]` | Seek forward by count gaps | `l` / `l` |
 | `seek-back` | | `seek-back [count]` | Seek backward by count gaps | `h` / `h` |
+| `frame-next` | | `frame-next [count]` | Move forward count frames | `w` / `w` |
+| `frame-prev` | | `frame-prev [count]` | Move backward count frames | `b` / `b` |
+| `frame-end` | | `frame-end [count]` | Move to the end of the frame count frames ahead | `e` / `e` |
 | `gap-up` | | `gap-up [count]` | Move gap up the base ladder by count steps | `k` / `k` |
 | `gap-down` | | `gap-down [count]` | Move gap down the base ladder by count steps | `j` / `j` |
 | `undo` | | `undo [count]` | Undo the last cut count times | `u` / |

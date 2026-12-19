@@ -6,8 +6,11 @@ Normal and Visual keys share one verb registry:
 
 | Verb | Normal | Visual | Count meaning |
 | --- | --- | --- | --- |
-| `seek-forward` | `l` | `l` | Smart seek forward by `count * gap_ms` (strict when `smart_seek` is off) |
-| `seek-back` | `h` | `h` | Smart seek backward by `count * gap_ms` (strict when `smart_seek` is off) |
+| `seek-forward` | `l` | `l` | Move forward `count * gap_ms`, clamped to the timeline |
+| `seek-back` | `h` | `h` | Move backward `count * gap_ms`, clamped to the timeline |
+| `frame-next` | `w` | `w` | Move to the start of frame `count` frames ahead (clamped to `total_ms`) |
+| `frame-prev` | `b` | `b` | Move to the start of frame `count` frames back (clamped to `0`) |
+| `frame-end` | `e` | `e` | Move to the end of frame `count` frames ahead (`1e` is the current frame end) |
 | `gap-up` | `k` | `k` | Move gap up `count` ladder steps |
 | `gap-down` | `j` | `j` | Move gap down `count` ladder steps |
 | `play-toggle` | `Space` | | Ignore count |
@@ -56,6 +59,9 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | --- | --- |
 | `seek-forward [count]` | |
 | `seek-back [count]` | |
+| `frame-next [count]` | |
+| `frame-prev [count]` | |
+| `frame-end [count]` | |
 | `gap-up [count]` | |
 | `gap-down [count]` | |
 | `search-next [count]` | `next` |
@@ -86,6 +92,6 @@ Unknown commands show `E: unknown command`; malformed or extra arguments show `E
 | 4 | `3600000ms` | `1h` |
 | 5 | `86400000ms` | `1d` |
 
-The default is index 2 (`1s`). Playback is always fixed at 1x; gap only controls `h`/`l` jumps.
+The default is index 2 (`1s`). Playback is always fixed at 1x; gap only controls `h`/`l` jumps. `h`/`l` move by `count * gap_ms` and clamp to `[0, total_ms]`; they do not skip idle ranges.
 
-With `smart_seek = on` (the default), `h`/`l` snap to 1ms before the next/previous visible change point when the requested range contains no changes; the snap margin is `smart_seek_margin` (default `0.001s`). Use `:set smart_seek off` to restore strict `count * gap_ms` stepping for the session, or edit the config file (see [config.md](config.md)).
+Frame stepping uses visible change points. Frame starts are `S = sorted(unique({0} ∪ change_times))`, where `change_times` are the timestamps whose events visibly change the screen, pen, size, or cursor. Frame `k` covers `[S[k], S[k+1])` in integer milliseconds, and the last frame covers `[S[last], total_ms]`. The current frame is the largest `k` with `S[k] <= current_ms`. `w` moves to `S[k + count]` (or `total_ms` when out of range), `b` moves to `S[max(k - count, 0)]`, and `e` moves to the end of frame `min(k + count - 1, last)`; `1e` is the current frame end. Zero-length last frames (when the last change point equals `total_ms`) end at `total_ms`.

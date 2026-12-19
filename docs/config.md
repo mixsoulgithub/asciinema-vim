@@ -1,6 +1,6 @@
 # Config
 
-`asciinema-vim` reads an optional INI file for global preferences. Preferences are not stored in `.cast` files.
+`asciinema-vim` reads an optional INI file for global preferences. Preferences are not stored in `.cast` files. The option registry is currently empty, but the file format and discovery order remain stable for future options.
 
 ## Discovery order
 
@@ -29,8 +29,6 @@ The config is loaded before entering raw mode, so parse errors do not disturb th
 ```ini
 # asciinema-vim config (only include keys you want to change)
 [prefs]
-smart_seek = true
-smart_seek_margin = 0.001s
 ```
 
 - `#` starts a comment; blank lines are ignored.
@@ -42,12 +40,7 @@ smart_seek_margin = 0.001s
 
 ## Options
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `smart_seek` | bool | `true` | Skip idle ranges without visible changes when seeking with `h`/`l`; accepts `true`/`false`/`on`/`off` |
-| `smart_seek_margin` | duration | `0.001s` | Snap margin before a change point; accepts decimal seconds or `d`/`h`/`m`/`s`/`ms` composite durations; must round to at least `1ms` |
-
-Durations are converted to integer milliseconds. Values that round to `0ms` are rejected.
+The option registry is currently empty. Any key in `[prefs]`, including previously documented keys, is rejected as `unknown option`.
 
 ## Runtime `:set`
 
@@ -55,21 +48,14 @@ Durations are converted to integer milliseconds. Values that round to `0ms` are 
 
 ```text
 :set                                  query all options
-:set smart_seek                       query one option
-:set smart_seek off                   disable smart seek (also accepts false)
-:set smart_seek on                    enable smart seek (also accepts true)
-:set smart_seek_margin 0.001s         set the snap margin
+:set <option>                         query one option
+:set <option> <value>                 update one option
 ```
 
-Queries and successful updates are shown as a temporary bottom-bar message such as `smart_seek = off` until the next key press. Boolean values are displayed canonically as `on`/`off`. Missing arguments, unknown options, and invalid values show `E: ...` and leave the current value unchanged.
+Queries and successful updates are shown as a temporary bottom-bar message until the next key press. Missing arguments, unknown options, and invalid values show `E: ...` and leave the current value unchanged. With the current empty option registry, querying or setting a named option reports `E: unknown option`.
 
 Precedence is built-in defaults, then the INI file, then runtime `:set`.
 
 ## Completing `:set`
 
-Command-line completion with hint popup generates `:set` candidates from this option registry:
-
-- After `:set `, the second token completes to all option names (`smart_seek`, `smart_seek_margin`).
-- After a boolean option such as `:set smart_seek `, candidates are the canonical values `on` and `off`; `true`/`false` are still valid at execution but are not shown in the candidate list.
-- After a duration option such as `:set smart_seek_margin `, there are no fixed candidates; the popup shows the duration syntax and current value, for example `smart_seek_margin = 0.001s  (duration, e.g. 0.001s)`.
-- The popup detail line shows each option's type, current value, default, and constraints (duration must be at least `1ms`).
+Command-line completion with hint popup generates `:set` candidates from the option registry. With the registry empty, `:set ` has no option candidates and the popup stays closed.

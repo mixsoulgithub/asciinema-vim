@@ -2,6 +2,9 @@
 pub enum VerbId {
     SeekForward,
     SeekBack,
+    FrameNext,
+    FramePrev,
+    FrameEnd,
     GapUp,
     GapDown,
     PlayToggle,
@@ -25,6 +28,7 @@ pub enum VerbId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountMode {
     MultiplyGap,
+    Frames,
     Steps,
     RepeatMatches,
     RepeatTimes,
@@ -80,6 +84,39 @@ pub const VERBS: &[VerbSpec] = &[
         colon_enabled: true,
         usage: "seek-back [count]",
         summary: "Seek backward by count gaps",
+    },
+    VerbSpec {
+        id: VerbId::FrameNext,
+        name: "frame-next",
+        aliases: &[],
+        normal_keys: &[Key::Char('w')],
+        visual_keys: &[Key::Char('w')],
+        count_mode: CountMode::Frames,
+        colon_enabled: true,
+        usage: "frame-next [count]",
+        summary: "Move forward count frames",
+    },
+    VerbSpec {
+        id: VerbId::FramePrev,
+        name: "frame-prev",
+        aliases: &[],
+        normal_keys: &[Key::Char('b')],
+        visual_keys: &[Key::Char('b')],
+        count_mode: CountMode::Frames,
+        colon_enabled: true,
+        usage: "frame-prev [count]",
+        summary: "Move backward count frames",
+    },
+    VerbSpec {
+        id: VerbId::FrameEnd,
+        name: "frame-end",
+        aliases: &[],
+        normal_keys: &[Key::Char('e')],
+        visual_keys: &[Key::Char('e')],
+        count_mode: CountMode::Frames,
+        colon_enabled: true,
+        usage: "frame-end [count]",
+        summary: "Move to the end of the frame count frames ahead",
     },
     VerbSpec {
         id: VerbId::GapUp,
@@ -381,6 +418,33 @@ mod tests {
             Some(VerbId::GotoEnd)
         );
         assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('w')),
+            Some(VerbId::FrameNext)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('w')),
+            Some(VerbId::FrameNext)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('b')),
+            Some(VerbId::FramePrev)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('b')),
+            Some(VerbId::FramePrev)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('e')),
+            Some(VerbId::FrameEnd)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('e')),
+            Some(VerbId::FrameEnd)
+        );
+        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('W')), None);
+        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('B')), None);
+        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('E')), None);
+        assert_eq!(
             lookup_key(KeyContext::Normal, Key::Char('%')),
             Some(VerbId::GotoPercent)
         );
@@ -398,6 +462,9 @@ mod tests {
         let expected = [
             (VerbId::SeekForward, CountMode::MultiplyGap),
             (VerbId::SeekBack, CountMode::MultiplyGap),
+            (VerbId::FrameNext, CountMode::Frames),
+            (VerbId::FramePrev, CountMode::Frames),
+            (VerbId::FrameEnd, CountMode::Frames),
             (VerbId::GapUp, CountMode::Steps),
             (VerbId::GapDown, CountMode::Steps),
             (VerbId::PlayToggle, CountMode::Ignore),

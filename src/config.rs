@@ -1,4 +1,3 @@
-use crate::render::format_duration;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -8,33 +7,19 @@ pub const DEFAULT_CONFIG_TEXT: &str = "\
 # Only keys you want to change need to be present.
 
 [prefs]
-# Skip unchanged idle ranges when seeking with h/l (true/false/on/off).
-smart_seek = true
-# Margin before a change point; seconds decimal or d/h/m/s composite, minimum 1ms.
-smart_seek_margin = 0.001s
 ";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
-    pub smart_seek: bool,
-    pub smart_seek_margin_ms: i64,
-}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {}
 
-impl Default for Config {
-    fn default() -> Config {
-        Config {
-            smart_seek: true,
-            smart_seek_margin_ms: 1,
-        }
-    }
-}
-
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionKind {
     Bool,
     Duration,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionDefault {
     Bool(bool),
@@ -49,46 +34,14 @@ pub struct OptionSpec {
     pub summary: &'static str,
 }
 
-pub const OPTION_SPECS: &[OptionSpec] = &[
-    OptionSpec {
-        name: "smart_seek",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(true),
-        summary: "Skip unchanged idle ranges when seeking with h/l",
-    },
-    OptionSpec {
-        name: "smart_seek_margin",
-        kind: OptionKind::Duration,
-        default: OptionDefault::DurationMs(1),
-        summary: "Margin before a change point, minimum 1ms",
-    },
-];
+pub const OPTION_SPECS: &[OptionSpec] = &[];
 
 #[allow(dead_code)]
 pub fn option_spec(name: &str) -> Option<&'static OptionSpec> {
     OPTION_SPECS.iter().find(|spec| spec.name == name)
 }
 
-pub fn parse_bool(value: &str) -> Result<bool, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "on" => Ok(true),
-        "false" | "off" => Ok(false),
-        _ => Err(format!(
-            "expected true/false/on/off, got {:?}",
-            value.trim()
-        )),
-    }
-}
-
-pub fn parse_duration_ms(input: &str) -> Result<i64, String> {
-    let ms = parse_duration_ms_nonneg(input)?;
-    if ms < 1 {
-        return Err("duration rounds to 0ms (minimum 1ms)".to_string());
-    }
-    Ok(ms)
-}
-
-// 媒体导出允许 0ms 时间点，配置项仍走 parse_duration_ms 的最小 1ms 约束。
+// 媒体导出允许 0ms 时间点。
 pub fn parse_duration_ms_nonneg(input: &str) -> Result<i64, String> {
     let s = input.trim();
     if s.is_empty() {
@@ -150,38 +103,12 @@ fn finalize_duration_ms_nonneg(ms: f64) -> Result<i64, String> {
     Ok(rounded as i64)
 }
 
-pub fn set_option(config: &mut Config, name: &str, value: &str) -> Result<(), String> {
-    match name {
-        "smart_seek" => {
-            config.smart_seek =
-                parse_bool(value).map_err(|e| format!("smart_seek: {}", e))?;
-            Ok(())
-        }
-        "smart_seek_margin" => {
-            let ms = parse_duration_ms(value)
-                .map_err(|e| format!("smart_seek_margin: {}", e))?;
-            if ms < 1 {
-                return Err("smart_seek_margin: must be at least 1ms".to_string());
-            }
-            config.smart_seek_margin_ms = ms;
-            Ok(())
-        }
-        _ => Err(format!("unknown option {:?}", name)),
-    }
+pub fn set_option(_config: &mut Config, name: &str, _value: &str) -> Result<(), String> {
+    Err(format!("unknown option {:?}", name))
 }
 
-pub fn format_option(config: &Config, name: &str) -> Option<String> {
-    match name {
-        "smart_seek" => Some(format!(
-            "smart_seek = {}",
-            if config.smart_seek { "on" } else { "off" }
-        )),
-        "smart_seek_margin" => Some(format!(
-            "smart_seek_margin = {}",
-            format_duration(config.smart_seek_margin_ms)
-        )),
-        _ => None,
-    }
+pub fn format_option(_config: &Config, _name: &str) -> Option<String> {
+    None
 }
 
 pub fn format_all_options(config: &Config) -> String {
@@ -412,34 +339,22 @@ mod tests {
         let parsed = parse_config_text(DEFAULT_CONFIG_TEXT, "default").unwrap();
         assert_eq!(parsed, Config::default());
         let config = Config::default();
-        assert_eq!(format_option(&config, "smart_seek").unwrap(), "smart_seek = on");
-        assert_eq!(
-            format_option(&config, "smart_seek_margin").unwrap(),
-            "smart_seek_margin = 0.001s"
-        );
-        assert_eq!(
-            format_all_options(&config),
-            "smart_seek = on    smart_seek_margin = 0.001s"
-        );
+        assert!(OPTION_SPECS.is_empty());
+        assert_eq!(format_option(&config, "smart_seek"), None);
+        assert_eq!(format_option(&config, "smart_seek_margin"), None);
+        assert_eq!(format_all_options(&config), "");
     }
 
     #[test]
     fn ini_overlay_and_errors() {
-        let config = parse_config_text(
-            "# comment\n\n[prefs]\nsmart_seek = false\nsmart_seek_margin = 0.05s # tail\n",
-            "t.ini",
-        )
-        .unwrap();
-        assert!(!config.smart_seek);
-        assert_eq!(config.smart_seek_margin_ms, 50);
+        let config = parse_config_text("# comment\n\n[prefs]\n", "t.ini").unwrap();
+        assert_eq!(config, Config::default());
 
         let cases = [
-            ("[prefs]\nsmart_seek = on\nsmart_seek = off\n", "t.ini:3:"),
+            ("[prefs]\nsmart_seek = on\n", "t.ini:2:"),
             ("[other]\nsmart_seek = on\n", "t.ini:1:"),
             ("[prefs]\nunknown = 1\n", "t.ini:2:"),
-            ("[prefs]\nsmart_seek = maybe\n", "t.ini:2:"),
-            ("[prefs]\nsmart_seek_margin = nope\n", "t.ini:2:"),
-            ("[prefs]\nsmart_seek_margin = 0.0004s\n", "t.ini:2:"),
+            ("[prefs]\nsmart_seek_margin = 0.05s\n", "t.ini:2:"),
             ("smart_seek = on\n", "t.ini:1:"),
             ("[prefs]\nnot a pair\n", "t.ini:2:"),
         ];
@@ -451,20 +366,20 @@ mod tests {
 
     #[test]
     fn duration_parser_accepts_decimal_and_composite() {
-        assert_eq!(parse_duration_ms("0.001").unwrap(), 1);
-        assert_eq!(parse_duration_ms("0.001s").unwrap(), 1);
-        assert_eq!(parse_duration_ms("1ms").unwrap(), 1);
-        assert_eq!(parse_duration_ms("50ms").unwrap(), 50);
-        assert_eq!(parse_duration_ms("0.05s").unwrap(), 50);
-        assert_eq!(parse_duration_ms("1.5").unwrap(), 1500);
-        assert_eq!(parse_duration_ms("1m").unwrap(), 60_000);
-        assert_eq!(parse_duration_ms("1h2m3.456s").unwrap(), 3_723_456);
-        assert_eq!(parse_duration_ms("1d2h").unwrap(), 93_600_000);
-        assert!(parse_duration_ms("0").is_err());
-        assert!(parse_duration_ms("0.0004s").is_err());
-        assert!(parse_duration_ms("-1s").is_err());
-        assert!(parse_duration_ms("1x").is_err());
-        assert!(parse_duration_ms("").is_err());
+        assert_eq!(parse_duration_ms_nonneg("0.001").unwrap(), 1);
+        assert_eq!(parse_duration_ms_nonneg("0.001s").unwrap(), 1);
+        assert_eq!(parse_duration_ms_nonneg("1ms").unwrap(), 1);
+        assert_eq!(parse_duration_ms_nonneg("50ms").unwrap(), 50);
+        assert_eq!(parse_duration_ms_nonneg("0.05s").unwrap(), 50);
+        assert_eq!(parse_duration_ms_nonneg("1.5").unwrap(), 1500);
+        assert_eq!(parse_duration_ms_nonneg("1m").unwrap(), 60_000);
+        assert_eq!(parse_duration_ms_nonneg("1h2m3.456s").unwrap(), 3_723_456);
+        assert_eq!(parse_duration_ms_nonneg("1d2h").unwrap(), 93_600_000);
+        assert_eq!(parse_duration_ms_nonneg("0").unwrap(), 0);
+        assert_eq!(parse_duration_ms_nonneg("0.0004s").unwrap(), 0);
+        assert!(parse_duration_ms_nonneg("-1s").is_err());
+        assert!(parse_duration_ms_nonneg("1x").is_err());
+        assert!(parse_duration_ms_nonneg("").is_err());
     }
 
     #[test]
@@ -496,6 +411,7 @@ mod tests {
         let path = temp_path("bad.ini");
         std::fs::write(&path, "[prefs]\nsmart_seek = maybe\n").unwrap();
         let err = load_config(Some(&path), false).unwrap_err();
+        assert!(err.contains("unknown option"), "unexpected: {}", err);
         assert!(
             err.starts_with(&format!("{}:2:", path.display())),
             "unexpected: {}",
@@ -513,14 +429,18 @@ mod tests {
         let cfg_path = temp_path("env.ini");
         let default_dir = temp_path("xdg");
         let default_path = default_dir.join("asciinema-vim/config.ini");
-        std::fs::write(&cfg_path, "[prefs]\nsmart_seek = off\n").unwrap();
+        std::fs::write(&cfg_path, "[prefs]\nunknown = 1\n").unwrap();
 
         let old_env = std::env::var("ASCIINEMA_VIM_CONFIG").ok();
         let old_xdg = std::env::var("XDG_CONFIG_HOME").ok();
         std::env::set_var("ASCIINEMA_VIM_CONFIG", &cfg_path);
         std::env::set_var("XDG_CONFIG_HOME", &default_dir);
-        let loaded = load_config(None, false).unwrap();
-        assert!(!loaded.smart_seek);
+        let err = load_config(None, false).unwrap_err();
+        assert!(
+            err.starts_with(&format!("{}:2:", cfg_path.display())),
+            "unexpected: {}",
+            err
+        );
         std::env::remove_var("ASCIINEMA_VIM_CONFIG");
         // 默认路径不存在时静默使用内置默认
         let loaded_default = load_config(None, false).unwrap();
@@ -528,9 +448,13 @@ mod tests {
 
         // 建立默认文件后读取
         std::fs::create_dir_all(default_path.parent().unwrap()).unwrap();
-        std::fs::write(&default_path, "[prefs]\nsmart_seek_margin = 0.05s\n").unwrap();
-        let loaded_default = load_config(None, false).unwrap();
-        assert_eq!(loaded_default.smart_seek_margin_ms, 50);
+        std::fs::write(&default_path, "[prefs]\nunknown = 1\n").unwrap();
+        let err = load_config(None, false).unwrap_err();
+        assert!(
+            err.starts_with(&format!("{}:2:", default_path.display())),
+            "unexpected: {}",
+            err
+        );
 
         // --no-config 跳过环境变量与默认文件
         std::env::set_var("ASCIINEMA_VIM_CONFIG", &cfg_path);

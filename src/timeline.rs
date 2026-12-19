@@ -94,6 +94,88 @@ impl TimelineIndex {
     }
 }
 
+// 基于可见变化点的帧视图。帧起点 S = sorted(unique({0} ∪ change_times)),
+// change_times 已由 TimelineIndex::build 按时间戳组升序去重,这里只处理 0 的隐式重复。
+#[derive(Debug, Clone, Copy)]
+pub struct Frames<'a> {
+    change_times: &'a [i64],
+    total_ms: i64,
+}
+
+impl<'a> Frames<'a> {
+    pub fn new(change_times: &'a [i64], total_ms: i64) -> Frames<'a> {
+        Frames {
+            change_times,
+            total_ms: total_ms.max(0),
+        }
+    }
+
+    fn has_explicit_zero(&self) -> bool {
+        self.change_times.first() == Some(&0)
+    }
+
+    pub fn count(&self) -> usize {
+        self.change_times.len() + usize::from(!self.has_explicit_zero())
+    }
+
+    pub fn start(&self, frame: usize) -> i64 {
+        debug_assert!(frame < self.count());
+        if frame == 0 {
+            return 0;
+        }
+        if self.has_explicit_zero() {
+            self.change_times[frame]
+        } else {
+            self.change_times[frame - 1]
+        }
+    }
+
+    pub fn current(&self, current_ms: i64) -> usize {
+        let cur = current_ms.clamp(0, self.total_ms);
+        let passed = self.change_times.partition_point(|&t| t <= cur);
+        let frame = if self.has_explicit_zero() {
+            passed.saturating_sub(1)
+        } else {
+            passed
+        };
+        frame.min(self.count() - 1)
+    }
+
+    pub fn end_of(&self, frame: usize) -> i64 {
+        let last = self.count() - 1;
+        let frame = frame.min(last);
+        if frame < last {
+            (self.start(frame + 1) - 1).clamp(0, self.total_ms)
+        } else {
+            self.total_ms
+        }
+    }
+
+    pub fn next(&self, current_ms: i64, count: u32) -> i64 {
+        let frame = self.current(current_ms);
+        let steps = usize::try_from(count).unwrap_or(usize::MAX);
+        let target = frame.saturating_add(steps);
+        if target < self.count() {
+            self.start(target)
+        } else {
+            self.total_ms
+        }
+    }
+
+    pub fn prev(&self, current_ms: i64, count: u32) -> i64 {
+        let frame = self.current(current_ms);
+        let steps = usize::try_from(count).unwrap_or(usize::MAX);
+        self.start(frame.saturating_sub(steps))
+    }
+
+    pub fn end(&self, current_ms: i64, count: u32) -> i64 {
+        let frame = self.current(current_ms);
+        let steps = usize::try_from(count.saturating_sub(1)).unwrap_or(usize::MAX);
+        let target = frame.saturating_add(steps).min(self.count() - 1);
+        self.end_of(target)
+    }
+}
+
 fn record_checkpoint(checkpoints: &mut Vec<Snapshot>, vt: &avt::Vt, applied: usize, t_ms: i64) {
     let (cols, rows) = vt.size();
     let snapshot = Snapshot {
@@ -384,6 +466,68 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn frames_without_changes_cover_whole_timeline() {
+        let frames = Frames::new(&[], 5000);
+        assert_eq!(frames.count(), 1);
+        assert_eq!(frames.start(0), 0);
+        assert_eq!(frames.current(0), 0);
+        assert_eq!(frames.current(4999), 0);
+        assert_eq!(frames.current(5000), 0);
+        assert_eq!(frames.end_of(0), 5000);
+        assert_eq!(frames.next(2500, 1), 5000);
+        assert_eq!(frames.prev(2500, 1), 0);
+        assert_eq!(frames.end(2500, 1), 5000);
+    }
+
+    #[test]
+    fn frames_dedup_zero_and_split_adjacent_milliseconds() {
+        let frames = Frames::new(&[0, 1, 2, 4], 4);
+        assert_eq!(frames.count(), 4);
+        assert_eq!(
+            (0..4).map(|k| frames.start(k)).collect::<Vec<_>>(),
+            vec![0, 1, 2, 4]
+        );
+        assert_eq!(
+            (0..4).map(|k| frames.end_of(k)).collect::<Vec<_>>(),
+            vec![0, 1, 3, 4]
+        );
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|t| frames.current(t)),
+            [0, 1, 2, 2, 3]
+        );
+        assert_eq!(frames.next(0, 1), 1);
+        assert_eq!(frames.prev(4, 2), 1);
+    }
+
+    #[test]
+    fn frames_last_zero_length_and_end_clamp() {
+        let frames = Frames::new(&[0, 1000], 1000);
+        assert_eq!(frames.count(), 2);
+        assert_eq!(frames.end_of(0), 999);
+        assert_eq!(frames.end_of(1), 1000);
+        assert_eq!(frames.current(999), 0);
+        assert_eq!(frames.current(1000), 1);
+        assert_eq!(frames.next(999, 1), 1000);
+        assert_eq!(frames.next(1000, 1), 1000);
+        assert_eq!(frames.prev(1000, 99), 0);
+        assert_eq!(frames.end(0, 1), 999);
+        assert_eq!(frames.end(0, 2), 1000);
+    }
+
+    #[test]
+    fn frames_counts_beyond_bounds_clamp() {
+        let frames = Frames::new(&[0, 100, 200], 1000);
+        assert_eq!(frames.next(0, 2), 200);
+        assert_eq!(frames.next(0, 3), 1000);
+        assert_eq!(frames.next(0, u32::MAX), 1000);
+        assert_eq!(frames.prev(1000, 2), 0);
+        assert_eq!(frames.prev(1000, u32::MAX), 0);
+        assert_eq!(frames.end(0, 2), 199);
+        assert_eq!(frames.end(0, 3), 1000);
+        assert_eq!(frames.end(0, u32::MAX), 1000);
     }
 
     #[test]
