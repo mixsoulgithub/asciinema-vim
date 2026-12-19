@@ -60,6 +60,8 @@ pub struct App {
     pub replay: Replay,
     // 会话级留黑区间 [start, end),仅用于时间线 bar,不写入 cast
     pub gaps: Vec<(i64, i64)>,
+    // 单进程 unnamed register,y 写入,p/P 读取
+    pub register: Option<cut::Segment>,
     pub undo_stack: Vec<UndoState>,
     pub redo_stack: Vec<UndoState>,
     // 底栏临时消息,下一次按键后清除
@@ -100,6 +102,7 @@ impl App {
             cursor_ms: 0,
             replay: Replay::new(cast),
             gaps: Vec::new(),
+            register: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             message: None,
@@ -155,6 +158,7 @@ impl App {
         s: i64,
         new_events: Vec<Event>,
         new_gaps: Vec<(i64, i64)>,
+        now: Instant,
     ) -> Result<(), String> {
         let old_events = std::mem::replace(&mut cast.events, new_events);
         let old_gaps = std::mem::replace(&mut self.gaps, new_gaps);
@@ -173,10 +177,14 @@ impl App {
         self.replay.reset(&cast.header);
         self.replay
             .seek(&cast.events, &cast.header, self.current_ms)?;
+        if self.playing {
+            self.play_anchor_ms = self.current_ms;
+            self.anchor_instant = Some(now);
+        }
         Ok(())
     }
 
-    fn delete_gap(&mut self, cast: &mut Cast) -> Result<(), String> {
+    fn delete_gap(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         let s = self.visual_anchor_ms.min(self.cursor_ms);
         let e = self.visual_anchor_ms.max(self.cursor_ms);
         if s == e {
@@ -191,10 +199,10 @@ impl App {
         let mut new_gaps = self.gaps.clone();
         new_gaps.push((s, e));
         normalize_gaps(&mut new_gaps, cast.total_ms());
-        self.apply_edit(cast, s, new_events, new_gaps)
+        self.apply_edit(cast, s, new_events, new_gaps, now)
     }
 
-    fn cut(&mut self, cast: &mut Cast) -> Result<(), String> {
+    fn cut(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         let s = self.visual_anchor_ms.min(self.cursor_ms);
         let e = self.visual_anchor_ms.max(self.cursor_ms);
         if s == e {
@@ -209,7 +217,66 @@ impl App {
         let new_events = cut::compute_cut_events(cast, s, e, &state_s, &state_e);
         let new_total = new_events.last().map(|ev| ev.t_ms).unwrap_or(0);
         let new_gaps = cut_gaps(&self.gaps, s, e, new_total);
-        self.apply_edit(cast, s, new_events, new_gaps)
+        self.apply_edit(cast, s, new_events, new_gaps, now)
+    }
+
+    fn yank(&mut self, cast: &Cast) -> Result<(), String> {
+        let s = self.visual_anchor_ms.min(self.cursor_ms);
+        let e = self.visual_anchor_ms.max(self.cursor_ms);
+        if s == e {
+            return Ok(());
+        }
+        let index = self.ensure_index(cast)?;
+        let start_state = cut::frame_state_with_index(cast, s, Some(&index))?;
+        let end_state = cut::frame_state_with_index(cast, e, Some(&index))?;
+        self.register = Some(cut::extract_segment(cast, s, e, start_state, end_state));
+        self.mode = Mode::Normal;
+        Ok(())
+    }
+
+    fn paste_insert(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
+        if self.register.is_none() {
+            self.message = Some("nothing to paste".to_string());
+            return Ok(());
+        }
+        let cur = self.current_ms;
+        let index = self.ensure_index(cast)?;
+        let dest_state = cut::frame_state_with_index(cast, cur, Some(&index))?;
+        let segment = self.register.as_ref().unwrap();
+        let duration = segment.duration_ms;
+        let new_events = cut::compute_paste_insert_events(cast, cur, segment, &dest_state);
+        let new_total = cast.total_ms().saturating_add(duration);
+        let new_gaps = insert_gaps(&self.gaps, cur, duration, new_total);
+        self.apply_edit(cast, cur, new_events, new_gaps, now)
+    }
+
+    fn paste_overwrite(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
+        if self.register.is_none() {
+            self.message = Some("nothing to paste".to_string());
+            return Ok(());
+        }
+        let cur = self.current_ms;
+        let old_total = cast.total_ms();
+        let index = self.ensure_index(cast)?;
+        let dest_state = cut::frame_state_with_index(cast, cur, Some(&index))?;
+        let segment = self.register.as_ref().unwrap();
+        let duration = segment.duration_ms;
+        let target_end = cur.saturating_add(duration);
+        let target_state = if target_end < old_total {
+            Some(cut::frame_state_with_index(cast, target_end, Some(&index))?)
+        } else {
+            None
+        };
+        let new_events = cut::compute_paste_overwrite_events(
+            cast,
+            cur,
+            segment,
+            &dest_state,
+            target_state.as_ref(),
+        );
+        let new_total = old_total.max(target_end);
+        let new_gaps = overwrite_gaps(&self.gaps, cur, target_end, old_total, new_total);
+        self.apply_edit(cast, cur, new_events, new_gaps, now)
     }
 
     fn finish_history_change(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
@@ -484,10 +551,19 @@ impl App {
                 }
             }
             VerbId::DeleteSelection => {
-                self.delete_gap(cast)?;
+                self.delete_gap(cast, now)?;
             }
             VerbId::CutSelection => {
-                self.cut(cast)?;
+                self.cut(cast, now)?;
+            }
+            VerbId::YankSelection => {
+                self.yank(cast)?;
+            }
+            VerbId::PasteInsert => {
+                self.paste_insert(cast, now)?;
+            }
+            VerbId::PasteOverwrite => {
+                self.paste_overwrite(cast, now)?;
             }
             VerbId::Undo => {
                 for _ in 0..count {
@@ -831,6 +907,52 @@ fn cut_gaps(gaps: &[(i64, i64)], s: i64, e: i64, new_total_ms: i64) -> Vec<(i64,
         let right_start = a.max(e);
         if right_start < b {
             out.push((right_start - duration, b - duration));
+        }
+    }
+    normalize_gaps(&mut out, new_total_ms);
+    out
+}
+
+fn insert_gaps(gaps: &[(i64, i64)], cur: i64, duration: i64, new_total_ms: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for &(a, b) in gaps {
+        if a < cur {
+            let left_end = b.min(cur);
+            if a < left_end {
+                out.push((a, left_end));
+            }
+        }
+        if b > cur {
+            let right_start = a.max(cur);
+            out.push((right_start + duration, b + duration));
+        }
+    }
+    normalize_gaps(&mut out, new_total_ms);
+    out
+}
+
+fn overwrite_gaps(
+    gaps: &[(i64, i64)],
+    cur: i64,
+    target_end: i64,
+    old_total_ms: i64,
+    new_total_ms: i64,
+) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    if target_end > old_total_ms {
+        // 覆盖延长总时长时保持原有 session gap 不变
+        out.extend_from_slice(gaps);
+    } else {
+        for &(a, b) in gaps {
+            if a < cur {
+                let left_end = b.min(cur);
+                if a < left_end {
+                    out.push((a, left_end));
+                }
+            }
+            if b > target_end {
+                out.push((a.max(target_end), b));
+            }
         }
     }
     normalize_gaps(&mut out, new_total_ms);
@@ -1290,6 +1412,266 @@ mod tests {
         assert_eq!(app.gaps, vec![(0, 1000)]);
         assert_eq!(app.total_ms, 2000);
         assert_eq!(app.current_ms, 0);
+    }
+
+    #[test]
+    fn yank_copies_selection_without_editing_or_clearing_search() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.visual_range(), Some((500, 1000, 1000)));
+        app.search_state = Some(SearchState { hits: vec![500] });
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(cast.events, original_events);
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+        assert!(app.gaps.is_empty());
+        assert!(app.search_state.is_some());
+        assert!(app.cache_allowed);
+        let segment = app.register.as_ref().unwrap();
+        assert_eq!(segment.duration_ms, 500);
+        let times: Vec<i64> = segment.events.iter().map(|ev| ev.t_ms).collect();
+        assert_eq!(times, vec![500]);
+
+        // 空选区 y 保持 Visual,不覆盖已有寄存器
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.register.as_ref().unwrap().duration_ms, 500);
+        assert_eq!(cast.events, original_events);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+    }
+
+    #[test]
+    fn paste_keys_errors_visual_ignore_and_count() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+
+        for key in [KeyCodeLike::Char('p'), KeyCodeLike::Char('P')] {
+            press(&mut app, &mut cast, key);
+            assert_eq!(app.message.as_deref(), Some("nothing to paste"));
+            assert_eq!(cast.events, original_events);
+            assert!(app.gaps.is_empty());
+            assert!(app.undo_stack.is_empty());
+        }
+
+        // Visual 下 p/P 不绑定
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        let before_range = app.visual_range();
+        let before_ms = app.current_ms;
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.visual_range(), before_range);
+        assert_eq!(app.current_ms, before_ms);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        // y 后 count 被忽略,仍只粘贴一次
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        let before_paste = cast.events.clone();
+        press(&mut app, &mut cast, KeyCodeLike::Char('3'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        assert_eq!(app.total_ms, 2500);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.undo_stack.len(), 1);
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, before_paste);
+        assert_eq!(app.total_ms, 2000);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn paste_insert_lifecycle_gaps_history_and_invalidation() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        app.gaps = vec![(0, 250), (800, 1200), (1500, 2000)];
+        app.search_state = Some(SearchState { hits: vec![500] });
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        assert_eq!(app.total_ms, 2500);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(
+            app.gaps,
+            vec![(0, 250), (800, 1000), (1500, 1700), (2000, 2500)]
+        );
+        assert!(app.search_state.is_none());
+        assert!(app.timeline_index.is_none());
+        assert!(!app.cache_allowed);
+        assert_eq!(app.undo_stack.len(), 1);
+        let pasted_events = cast.events.clone();
+        assert_ne!(pasted_events, original_events);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, original_events);
+        assert_eq!(app.gaps, vec![(0, 250), (800, 1200), (1500, 2000)]);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 1000);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, pasted_events);
+        assert_eq!(
+            app.gaps,
+            vec![(0, 250), (800, 1000), (1500, 1700), (2000, 2500)]
+        );
+        assert_eq!(app.total_ms, 2500);
+    }
+
+    #[test]
+    fn paste_overwrite_middle_gaps_and_undo_redo() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('b'));
+        assert_eq!(app.current_ms, 500);
+        app.gaps = vec![(0, 250), (400, 800), (1200, 1600), (1800, 2000)];
+        app.search_state = Some(SearchState { hits: vec![500] });
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 500);
+        assert_eq!(
+            app.gaps,
+            vec![(0, 250), (400, 500), (1200, 1600), (1800, 2000)]
+        );
+        assert!(app.search_state.is_none());
+        assert!(app.timeline_index.is_none());
+        assert!(!app.cache_allowed);
+        let overwritten_events = cast.events.clone();
+        assert_ne!(overwritten_events, original_events);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, original_events);
+        assert_eq!(
+            app.gaps,
+            vec![(0, 250), (400, 800), (1200, 1600), (1800, 2000)]
+        );
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 500);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, overwritten_events);
+        assert_eq!(
+            app.gaps,
+            vec![(0, 250), (400, 500), (1200, 1600), (1800, 2000)]
+        );
+    }
+
+    #[test]
+    fn paste_overwrite_into_gap_and_extend_with_gaps() {
+        // 先 d 留黑,再把 yank 片段 P 覆盖进空白 gap
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        assert_eq!(app.current_ms, 500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.gaps, vec![(0, 500)]);
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        assert_eq!(app.gaps, vec![]);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 0);
+
+        // 覆盖延长总时长时原有 gaps 不变,新总时长为 cur + duration
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        app.gaps = vec![(0, 400), (1800, 2000)];
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        assert_eq!(app.total_ms, 2500);
+        assert_eq!(app.current_ms, 2000);
+        assert_eq!(app.gaps, vec![(0, 400), (1800, 2000)]);
+    }
+
+    #[test]
+    fn consecutive_paste_undo_restores_each_step() {
+        let mut cast = timeline_cast();
+        let original_events = cast.events.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        let after_insert = cast.events.clone();
+        assert_eq!(app.total_ms, 2500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        let after_overwrite = cast.events.clone();
+        assert_eq!(app.total_ms, 2500);
+        assert_eq!(app.undo_stack.len(), 2);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, after_insert);
+        assert_eq!(app.total_ms, 2500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('u'));
+        assert_eq!(cast.events, original_events);
+        assert_eq!(app.total_ms, 2000);
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlR);
+        assert_eq!(cast.events, after_overwrite);
+        assert_eq!(app.total_ms, 2500);
+    }
+
+    #[test]
+    fn paste_save_reloads_frames_without_register_or_gaps() {
+        let path = temp_path("paste_save.cast");
+        let initial = timeline_cast();
+        std::fs::write(&path, initial.to_v3_string().unwrap()).unwrap();
+        let mut cast = Cast::load(&path).unwrap();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        app.gaps = vec![(0, 500)];
+        run_command(&mut app, &mut cast, "write");
+
+        let saved_events = cast.events.clone();
+        let reloaded = Cast::load(&path).unwrap();
+        assert_eq!(reloaded.events, saved_events);
+        let reloaded_app = App::new(&reloaded);
+        assert!(reloaded_app.register.is_none());
+        assert!(reloaded_app.gaps.is_empty());
+        for t in [0, 500, 1000, 1500, 2500] {
+            let mut in_mem = Replay::new(&cast);
+            in_mem.seek(&cast.events, &cast.header, t).unwrap();
+            let mut from_disk = Replay::new(&reloaded);
+            from_disk
+                .seek(&reloaded.events, &reloaded.header, t)
+                .unwrap();
+            assert_eq!(in_mem.vt.dump(), from_disk.vt.dump(), "t={}", t);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

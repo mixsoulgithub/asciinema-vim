@@ -97,9 +97,15 @@ Press `d` to delete the selected range `(start, end]` while preserving total dur
 
 Press `D` to cut and compress the selected range `(start, end]`. Cutting removes events in the range, shifts later events earlier, and inserts synthetic resize or restore events at the cut point so the frame after the cut matches the original frame at the end of the selection. Cutting to the end keeps the last `x` event moved to the cut start. `current_ms` becomes `min(start, new total)` and the editor returns to normal mode. Session gaps within the cut range are clipped or dropped, and gaps after `end` shift earlier by the cut duration.
 
-Gap metadata is not written to the cast file: saving records the rendered blank frames through synthetic events, and reopening the file starts with no gap markers on the timeline bar.
+Press `y` in Visual mode to yank the selected segment `(start, end]` into the single in-process unnamed register. Yanking copies frame states at both ends and the selected events with timestamps relative to the selection start; it does not modify events, gaps, search state, or the undo stack, and an empty selection is a no-op that keeps Visual mode. `y` overwrites the previous register; the register is never saved to the cast or shared across processes.
 
-`u` undoes deletions and cuts and `Ctrl+R` redoes them, restoring both events and session gaps; both accept counts. Visual and command modes do not bind them.
+In Normal mode, `p` inserts the yanked segment at `current_ms`: events at or before `current_ms` stay in place, later events shift by the segment duration, synthetic resize and RIS restore events switch to the segment start state and back to the original target state, total duration increases by the segment duration, and gaps starting after `current_ms` shift right while a gap crossing `current_ms` splits there. `P` overwrites the target interval `(current_ms, current_ms + duration]`: later events keep their original timestamps, the original target frame is restored at the interval end when it lies before the old total, and when the pasted segment reaches or passes the old end no target restore is inserted, the final frame is the segment end state, and total duration becomes `max(old_total, current_ms + duration)`; target gaps in the overwritten interval are clipped or removed (existing gaps stay unchanged when the overwrite extends the total). Both commands keep `current_ms` at the paste start, ignore counts, clear and rebuild the search/index cache and disable the saved timeline cache for the edited sequence, and show `E: nothing to paste` without changing anything when the register is empty. Visual mode does not bind `p` or `P`.
+
+Typical combinations: select a range, `y`, move elsewhere and `p` to insert it or `P` to replace the target; use `d` to leave a blank gap and `P` to paste over that gap; use `D` to compress a range and then `y`/`p` in the compressed timeline.
+
+Gap metadata is not written to the cast file: saving records the rendered blank frames through synthetic events, and reopening the file starts with no gap markers on the timeline bar. Saved pasted content is likewise represented only by the resulting synthetic and copied events.
+
+`u` undoes deletions, cuts, and pastes and `Ctrl+R` redoes them, restoring both events and session gaps; both accept counts. Visual and command modes do not bind them.
 
 ## Search
 
@@ -107,7 +113,7 @@ Press `/` in normal mode to enter a literal search pattern. The pattern is case-
 
 `Enter` scans the whole timeline and caches every hit time where the total number of pattern occurrences on the screen increases after all events at that timestamp are applied. In normal mode it jumps to the first hit after the current time. `n` and `N` navigate the cached hit list using the count prefix (default 1); they do not rescan or mutate events. Search pauses playback and does not wrap at either end. A failed search leaves the current frame and time unchanged and shows `E: pattern not found`.
 
-The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a deletion, cut, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`. Visual mode ignores `/`, `n`, and `N`.
+The last executed pattern is remembered for `n` and `N`; using them before any search shows `E: no previous search pattern`. After a deletion, cut, paste, undo, or redo, the hit cache is invalidated and rebuilt from the current event sequence on the next `n`/`N`. Visual mode ignores `/`, `n`, and `N`.
 
 With a remembered pattern, all visible matches on the current frame are highlighted by toggling inverse video while preserving each cell's foreground, background, and other attributes. A match crossing a soft wrap highlights cells on every physical row it covers; highlighting does not change the virtual terminal state or the cast. Matches that have scrolled off screen are only reflected in the bottom bar hit count. The `screenshot` and `video` export subcommands do not apply search highlighting.
 
@@ -135,7 +141,7 @@ Press `:` from normal mode. The command line accepts ASCII visible characters on
 
 Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
 
-Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
+Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
 
 Config file discovery and CLI options are documented in [config.md](config.md).
 

@@ -32,6 +32,9 @@ These verbs have Normal/Visual key bindings but are not accepted as `:` commands
 | `visual-toggle` | `v` / `v`, `Esc` | Enter or leave visual mode |
 | `delete-selection` | / `d` | Delete the selected time range leaving a blank gap |
 | `cut-selection` | / `D` | Cut and compress the selected time range |
+| `yank-selection` | / `y` | Yank the selected time range into the session register |
+| `paste-insert` | `p` / | Insert the yanked segment at the current time |
+| `paste-overwrite` | `P` / | Overwrite the timeline from the current time with the yanked segment |
 | `search-prompt` | `/` / | Open the search prompt |
 | `command-prompt` | `:` / | Open the command prompt |
 | `goto-start` | `gg` / `gg` | Go to the beginning |

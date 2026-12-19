@@ -11,6 +11,9 @@ pub enum VerbId {
     VisualToggle,
     DeleteSelection,
     CutSelection,
+    YankSelection,
+    PasteInsert,
+    PasteOverwrite,
     Undo,
     Redo,
     SearchPrompt,
@@ -184,6 +187,39 @@ pub const VERBS: &[VerbSpec] = &[
         colon_enabled: false,
         usage: "cut-selection",
         summary: "Cut and compress the selected time range",
+    },
+    VerbSpec {
+        id: VerbId::YankSelection,
+        name: "yank-selection",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[Key::Char('y')],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "yank-selection",
+        summary: "Yank the selected time range into the session register",
+    },
+    VerbSpec {
+        id: VerbId::PasteInsert,
+        name: "paste-insert",
+        aliases: &[],
+        normal_keys: &[Key::Char('p')],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "paste-insert",
+        summary: "Insert the yanked segment at the current time",
+    },
+    VerbSpec {
+        id: VerbId::PasteOverwrite,
+        name: "paste-overwrite",
+        aliases: &[],
+        normal_keys: &[Key::Char('P')],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "paste-overwrite",
+        summary: "Overwrite the timeline from the current time with the yanked segment",
     },
     VerbSpec {
         id: VerbId::Undo,
@@ -415,6 +451,18 @@ mod tests {
         assert_eq!(lookup_key(KeyContext::Normal, Key::Char('d')), None);
         assert_eq!(lookup_key(KeyContext::Normal, Key::Char('D')), None);
         assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('y')),
+            Some(VerbId::YankSelection)
+        );
+        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('p')), Some(VerbId::PasteInsert));
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('P')),
+            Some(VerbId::PasteOverwrite)
+        );
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('p')), None);
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('P')), None);
+        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('y')), None);
+        assert_eq!(
             lookup_key(KeyContext::Visual, Key::Char('/')),
             None
         );
@@ -488,6 +536,9 @@ mod tests {
             (VerbId::VisualToggle, CountMode::Ignore),
             (VerbId::DeleteSelection, CountMode::Ignore),
             (VerbId::CutSelection, CountMode::Ignore),
+            (VerbId::YankSelection, CountMode::Ignore),
+            (VerbId::PasteInsert, CountMode::Ignore),
+            (VerbId::PasteOverwrite, CountMode::Ignore),
             (VerbId::Undo, CountMode::RepeatTimes),
             (VerbId::Redo, CountMode::RepeatTimes),
             (VerbId::SearchPrompt, CountMode::Ignore),

@@ -17,6 +17,9 @@ Normal and Visual keys share one verb registry:
 | `visual-toggle` | `v` | `v` / `Esc` | Ignore count |
 | `delete-selection` | | `d` | Ignore count |
 | `cut-selection` | | `D` | Ignore count |
+| `yank-selection` | | `y` | Ignore count |
+| `paste-insert` | `p` | | Ignore count |
+| `paste-overwrite` | `P` | | Ignore count |
 | `undo` | `u` | | Repeat up to `count` times |
 | `redo` | `Ctrl+R` | | Repeat up to `count` times |
 | `search-prompt` | `/` | | Ignore count |
@@ -27,9 +30,11 @@ Normal and Visual keys share one verb registry:
 | `goto-end` | `G` | `G` | Ignore count |
 | `goto-percent` | `%` | `%` | Jump to `count%` of total duration (clamped to 100%) |
 
-Normal mode has no `d`, `D`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, and `Ctrl+R`. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
+Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
 In Visual mode, `d` deletes `(start, end]` while preserving the total timeline duration: the deleted range shows a blank default terminal screen, and frames at and after `end` match the original timeline. `D` performs the legacy compressed cut, removing the range and shifting later events earlier. Both exit Visual mode and set `current_ms` to `start`; counts are ignored.
+
+Also in Visual mode, `y` copies the selected segment `(start, end]` into the session unnamed register and exits Visual mode without changing events, gaps, search state, or undo history; an empty selection is a no-op and keeps Visual mode. In Normal mode, `p` inserts the yanked segment at the current time (shifting later events and increasing total duration), while `P` overwrites the target interval starting at the current time (restoring the original target frame at its end, or extending total duration when past the end). Both ignore counts. Pasting with an empty register shows `E: nothing to paste` and changes nothing. The register lives only in the current process and is never written to the cast.
 
 ## Count prefix
 

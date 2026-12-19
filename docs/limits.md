@@ -25,6 +25,7 @@
 - The timeline bar occupies the bottom host row only when the host has at least 3 rows; with fewer rows it is hidden. Width mapping gives every gap at least one column and falls back to linear mapping plus pinned gap starts when gaps exceed half the host width; current position and Visual endpoints use the same mapping.
 - Config discovery uses `--config`, `$ASCIINEMA_VIM_CONFIG`, then `$XDG_CONFIG_HOME/asciinema-vim/config.ini` or `~/.config/asciinema-vim/config.ini`; only `[prefs]` is supported, the option registry is currently empty, and `:set` changes are session-only.
 - The command-line completion hint popup is limited to 8 lines and the available rows above the bottom prompt; content wider than the host terminal is truncated from the right, and the popup hides when no row fits. Search prompt has no completion or hint popup.
-- Deletion and cutting write only to memory until `:w` or `:wq` is used.
+- Yank/paste uses one unnamed in-process register with no persistence, no multi-register support, and no system clipboard integration. Pasted segments are materialized as synthetic and copied events; overwriting past the old end extends total duration and keeps at most the last removed target `x` event at the new total. Reopening a saved file clears the register and shows no session gap metadata.
+- Deletion, cutting, and pasting write only to memory until `:w` or `:wq` is used.
 - The curl installer supports Linux x86_64 and macOS x86_64/arm64. Windows archives are available on the releases page.
 - There is no crates.io package; releases are distributed through the curl installer and GitHub Release archives.
