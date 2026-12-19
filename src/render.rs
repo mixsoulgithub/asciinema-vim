@@ -74,6 +74,16 @@ impl Renderer {
         }
     }
 
+    pub fn invalidate(&mut self) {
+        self.prev_grid.clear();
+        self.prev_cols = 0;
+        self.prev_rows = 0;
+        self.prev_layout = None;
+        self.prev_bottom = None;
+        self.prev_timeline.clear();
+        self.prev_cursor = None;
+    }
+
     // 每帧调用,只输出变化的 run、底栏和光标状态
     pub fn render<W: Write>(
         &mut self,
@@ -1479,6 +1489,88 @@ mod tests {
         let ticked = String::from_utf8_lossy(&out);
         assert!(!ticked.contains("48;5;52"));
         assert!(ticked.contains("7m"));
+    }
+
+    #[test]
+    fn invalidate_clears_cached_layout_for_tab_switch() {
+        let mut vt1 = Vt::builder()
+            .size(8, 2)
+            .scrollback_limit(0)
+            .build();
+        vt1.feed_str("AAAAAAAA");
+        let mut renderer = Renderer::new();
+        let mut out = Vec::new();
+        renderer
+            .render(
+                &mut out,
+                &vt1,
+                10,
+                4,
+                Path::new("a.cast"),
+                "1s",
+                0,
+                1000,
+                &[(0, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(!renderer.prev_grid.is_empty());
+        assert!(renderer.prev_bottom.is_some());
+        assert!(!renderer.prev_timeline.is_empty());
+        assert!(renderer.prev_layout.is_some());
+
+        renderer.invalidate();
+        assert!(renderer.prev_grid.is_empty());
+        assert_eq!(renderer.prev_cols, 0);
+        assert_eq!(renderer.prev_rows, 0);
+        assert!(renderer.prev_bottom.is_none());
+        assert!(renderer.prev_timeline.is_empty());
+        assert!(renderer.prev_layout.is_none());
+
+        let mut vt2 = Vt::builder()
+            .size(4, 1)
+            .scrollback_limit(0)
+            .build();
+        vt2.feed_str("BBBB");
+        out.clear();
+        renderer
+            .render(
+                &mut out,
+                &vt2,
+                10,
+                3,
+                Path::new("b.cast"),
+                "1s",
+                0,
+                500,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("\u{1b}[2J"));
+        assert!(rendered.contains("BBBB"));
+        assert!(rendered.contains("b.cast"));
+        assert!(!rendered.contains("AAAA"));
+        assert!(!rendered.contains("a.cast"));
+        assert_eq!(renderer.prev_grid.len(), 10 * 1);
+        assert_eq!(renderer.prev_timeline.len(), 10);
     }
 
     #[test]

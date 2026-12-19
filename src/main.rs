@@ -63,6 +63,10 @@ fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
         return match key.code {
             KeyCode::Char('c') | KeyCode::Char('C') => KeyCodeLike::CtrlC,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyCodeLike::CtrlR,
+            KeyCode::Char('t') | KeyCode::Char('T') => KeyCodeLike::CtrlT,
+            KeyCode::Char('n') | KeyCode::Char('N') => KeyCodeLike::CtrlN,
+            KeyCode::Char('p') | KeyCode::Char('P') => KeyCodeLike::CtrlP,
+            KeyCode::Char('w') | KeyCode::Char('W') => KeyCodeLike::CtrlW,
             _ => KeyCodeLike::Other,
         };
     }
@@ -90,7 +94,7 @@ fn run() -> Result<(), String> {
     let cli = config::parse_cli(&raw_args)?;
     if cli.help {
         println!(
-            "usage: asciinema-vim [flags] <file.cast>\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim doctor [--json]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
+            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim doctor [--json]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
         );
         return Ok(());
     }
@@ -108,19 +112,27 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let path = cli.file.ok_or_else(|| {
-        format!(
-            "usage: {} [flags] <file.cast>",
+    if cli.files.is_empty() {
+        return Err(format!(
+            "usage: {} [flags] <file.cast> [file.cast ...]",
             std::env::args().next().unwrap_or_default()
-        )
-    })?;
+        ));
+    }
     let prefs = config::load_config(cli.config.as_deref(), cli.no_config)?;
-    let mut cast = Cast::load(&path)?;
+    let mut loaded = Vec::with_capacity(cli.files.len());
+    for path in &cli.files {
+        loaded.push(Cast::load(path)?);
+    }
+    let mut casts = loaded.into_iter();
+    let mut cast = casts.next().unwrap();
 
     install_panic_hook();
     let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup failed: {}", e))?;
 
     let mut app = App::with_config(&cast, prefs);
+    for extra in casts {
+        app.add_parked_tab(extra);
+    }
     let mut renderer = Renderer::new();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -129,7 +141,7 @@ fn run() -> Result<(), String> {
     app.replay
         .seek(&cast.events, &cast.header, 0)
         .map_err(|e| format!("replay error: {}", e))?;
-    draw(&mut renderer, &mut out, &app, &path)
+    draw(&mut renderer, &mut out, &app, &cast)
         .map_err(|e| format!("render error: {}", e))?;
 
     loop {
@@ -152,6 +164,9 @@ fn run() -> Result<(), String> {
                     if matches!(action, app::Action::Quit) {
                         break;
                     }
+                    if app.take_redraw_requested() {
+                        renderer.invalidate();
+                    }
                 }
                 Event::Resize(_, _) => {}
                 _ => {}
@@ -160,7 +175,7 @@ fn run() -> Result<(), String> {
 
         app.tick(&cast, Instant::now())
             .map_err(|e| format!("replay error: {}", e))?;
-        draw(&mut renderer, &mut out, &app, &path)
+        draw(&mut renderer, &mut out, &app, &cast)
             .map_err(|e| format!("render error: {}", e))?;
     }
 
@@ -171,8 +186,13 @@ fn draw<W: Write>(
     renderer: &mut Renderer,
     out: &mut W,
     app: &App,
-    path: &PathBuf,
+    cast: &Cast,
 ) -> io::Result<()> {
+    let title = app.bottom_title(cast);
+    let path = title
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cast.path.clone());
+    let path = &path;
     let (host_cols, host_rows) = crossterm::terminal::size()?;
     let command = if app.mode == app::Mode::Command {
         Some(app.command.as_str())

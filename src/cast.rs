@@ -173,6 +173,21 @@ impl Cast {
         self.events.last().map(|e| e.t_ms).unwrap_or(0)
     }
 
+    pub fn scratch(path: PathBuf) -> Cast {
+        Cast {
+            path,
+            header: Header {
+                raw: "{\"version\":3,\"term\":{\"cols\":80,\"rows\":24}}".to_string(),
+                cols: 80,
+                rows: 24,
+            },
+            events: Vec::new(),
+            trailing_comments: Vec::new(),
+            recovered: None,
+            from_disk: false,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Cast, String> {
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;

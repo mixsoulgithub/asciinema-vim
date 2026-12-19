@@ -7,6 +7,7 @@ use crate::replay::Replay;
 use crate::search;
 use crate::timeline::{self, TimelineIndex};
 use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,6 +37,51 @@ pub struct UndoState {
 
 struct SearchState {
     hits: Vec<i64>,
+}
+
+struct TabState {
+    last_pattern: Option<String>,
+    search_state: Option<SearchState>,
+    current_ms: i64,
+    total_ms: i64,
+    gap_index: usize,
+    visual_anchor_ms: i64,
+    cursor_ms: i64,
+    replay: Replay,
+    gaps: Vec<(i64, i64)>,
+    undo_stack: Vec<UndoState>,
+    redo_stack: Vec<UndoState>,
+    timeline_generation: u64,
+    timeline_index: Option<(u64, Arc<TimelineIndex>)>,
+    cache_allowed: bool,
+    dirty: bool,
+}
+
+impl TabState {
+    fn fresh(cast: &Cast) -> TabState {
+        TabState {
+            last_pattern: None,
+            search_state: None,
+            current_ms: 0,
+            total_ms: cast.total_ms(),
+            gap_index: 2,
+            visual_anchor_ms: 0,
+            cursor_ms: 0,
+            replay: Replay::new(cast),
+            gaps: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            timeline_generation: 0,
+            timeline_index: None,
+            cache_allowed: true,
+            dirty: false,
+        }
+    }
+}
+
+struct ParkedTab {
+    cast: Cast,
+    state: TabState,
 }
 
 pub struct App {
@@ -73,6 +119,11 @@ pub struct App {
     timeline_index: Option<(u64, Arc<TimelineIndex>)>,
     // 仅未经 cut/undo/redo 的磁盘 cast 允许读写时间线缓存
     cache_allowed: bool,
+    pub dirty: bool,
+    // 当前活动 tab 的槽为 None,其余槽保存 parked Cast 与文档状态
+    tabs: Vec<Option<ParkedTab>>,
+    tab_at: usize,
+    redraw_requested: bool,
     pub exit: bool,
 }
 
@@ -111,8 +162,297 @@ impl App {
             timeline_generation: 0,
             timeline_index: None,
             cache_allowed: true,
+            dirty: false,
+            tabs: vec![None],
+            tab_at: 0,
+            redraw_requested: false,
             exit: false,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn tab_index(&self) -> usize {
+        self.tab_at
+    }
+
+    pub fn take_redraw_requested(&mut self) -> bool {
+        let redraw = self.redraw_requested;
+        self.redraw_requested = false;
+        redraw
+    }
+
+    pub fn bottom_title(&self, cast: &Cast) -> Option<String> {
+        let name = tab_name(cast);
+        if self.tabs.len() > 1 {
+            let star = if self.dirty { "*" } else { "" };
+            Some(format!(
+                "[{}/{}] {}{}",
+                self.tab_at + 1,
+                self.tabs.len(),
+                name,
+                star
+            ))
+        } else if cast.path.as_os_str().is_empty() {
+            let star = if self.dirty { "*" } else { "" };
+            Some(format!("scratch{}", star))
+        } else {
+            None
+        }
+    }
+
+    fn take_active_state(&mut self) -> TabState {
+        TabState {
+            last_pattern: self.last_pattern.take(),
+            search_state: self.search_state.take(),
+            current_ms: self.current_ms,
+            total_ms: self.total_ms,
+            gap_index: self.gap_index,
+            visual_anchor_ms: self.visual_anchor_ms,
+            cursor_ms: self.cursor_ms,
+            replay: std::mem::replace(&mut self.replay, Replay::placeholder()),
+            gaps: std::mem::take(&mut self.gaps),
+            undo_stack: std::mem::take(&mut self.undo_stack),
+            redo_stack: std::mem::take(&mut self.redo_stack),
+            timeline_generation: std::mem::replace(&mut self.timeline_generation, 0),
+            timeline_index: self.timeline_index.take(),
+            cache_allowed: std::mem::replace(&mut self.cache_allowed, true),
+            dirty: std::mem::replace(&mut self.dirty, false),
+        }
+    }
+
+    fn install_state(&mut self, state: TabState) {
+        self.last_pattern = state.last_pattern;
+        self.search_state = state.search_state;
+        self.current_ms = state.current_ms;
+        self.total_ms = state.total_ms;
+        self.gap_index = state.gap_index;
+        self.visual_anchor_ms = state.visual_anchor_ms;
+        self.cursor_ms = state.cursor_ms;
+        self.replay = state.replay;
+        self.gaps = state.gaps;
+        self.undo_stack = state.undo_stack;
+        self.redo_stack = state.redo_stack;
+        self.timeline_generation = state.timeline_generation;
+        self.timeline_index = state.timeline_index;
+        self.cache_allowed = state.cache_allowed;
+        self.dirty = state.dirty;
+        // 切换 tab 时折叠所有临时 UI 状态并暂停播放
+        self.playing = false;
+        self.anchor_instant = None;
+        self.play_anchor_ms = self.current_ms;
+        self.mode = Mode::Normal;
+        self.command.clear();
+        self.search_input.clear();
+        self.completion = None;
+        self.pending_count = 0;
+        self.pending_g = false;
+        self.message = None;
+        self.status_message = None;
+    }
+
+    pub fn add_parked_tab(&mut self, cast: Cast) {
+        let state = TabState::fresh(&cast);
+        self.tabs.push(Some(ParkedTab { cast, state }));
+    }
+
+    fn push_new_tab(&mut self, cast: &mut Cast, new_cast: Cast) -> Result<(), String> {
+        let state = TabState::fresh(&new_cast);
+        let old_state = self.take_active_state();
+        let old_cast = std::mem::replace(cast, new_cast);
+        self.tabs[self.tab_at] = Some(ParkedTab {
+            cast: old_cast,
+            state: old_state,
+        });
+        self.tabs.push(None);
+        self.tab_at = self.tabs.len() - 1;
+        self.install_state(state);
+        self.redraw_requested = true;
+        self.replay
+            .seek(&cast.events, &cast.header, 0)?;
+        self.status_message = cast.recovered.as_ref().map(|r| r.message());
+        Ok(())
+    }
+
+    pub fn switch_tab(&mut self, cast: &mut Cast, target: usize) -> Result<(), String> {
+        if target >= self.tabs.len() || target == self.tab_at {
+            return Ok(());
+        }
+        let parked = self.tabs[target]
+            .take()
+            .ok_or_else(|| "invalid tab".to_string())?;
+        let old_state = self.take_active_state();
+        let old_cast = std::mem::replace(cast, parked.cast);
+        self.tabs[self.tab_at] = Some(ParkedTab {
+            cast: old_cast,
+            state: old_state,
+        });
+        self.tab_at = target;
+        self.install_state(parked.state);
+        self.redraw_requested = true;
+        self.replay
+            .seek(&cast.events, &cast.header, self.current_ms)?;
+        Ok(())
+    }
+
+    fn tab_next(&mut self, cast: &mut Cast, forward: bool) -> Result<(), String> {
+        let count = self.tabs.len();
+        if count <= 1 {
+            return Ok(());
+        }
+        let target = if forward {
+            (self.tab_at + 1) % count
+        } else {
+            (self.tab_at + count - 1) % count
+        };
+        self.switch_tab(cast, target)
+    }
+
+    fn tab_of_path(&self, cast: &Cast, path: &Path) -> Option<usize> {
+        let want = canonical_key(path);
+        for index in 0..self.tabs.len() {
+            let tab_cast = if index == self.tab_at {
+                cast
+            } else {
+                match self.tabs[index].as_ref() {
+                    Some(tab) => &tab.cast,
+                    None => continue,
+                }
+            };
+            if tab_cast.path.as_os_str().is_empty() {
+                continue;
+            }
+            if canonical_key(&tab_cast.path) == want {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn open_tab_path(&mut self, cast: &mut Cast, raw: &str) -> Result<(), String> {
+        let path = expand_tilde(raw);
+        if let Some(index) = self.tab_of_path(cast, &path) {
+            return self.switch_tab(cast, index);
+        }
+        let new_cast = if path.exists() {
+            Cast::load(&path)?
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if !parent.is_dir() {
+                return Err(format!(
+                    "parent directory does not exist: {}",
+                    parent.display()
+                ));
+            }
+            Cast::scratch(path)
+        };
+        self.push_new_tab(cast, new_cast)
+    }
+
+    fn close_tab(&mut self, cast: &mut Cast, force: bool) -> Result<Option<Action>, String> {
+        if self.dirty && !force {
+            self.message = Some("unsaved changes: use :tabclose! to discard".to_string());
+            return Ok(None);
+        }
+        if self.tabs.len() == 1 {
+            self.exit = true;
+            return Ok(Some(Action::Quit));
+        }
+        let index = self.tab_at;
+        self.tabs.remove(index);
+        let next = index.min(self.tabs.len() - 1);
+        let parked = self.tabs[next]
+            .take()
+            .ok_or_else(|| "invalid tab".to_string())?;
+        *cast = parked.cast;
+        self.tab_at = next;
+        self.install_state(parked.state);
+        self.redraw_requested = true;
+        self.replay
+            .seek(&cast.events, &cast.header, self.current_ms)?;
+        Ok(None)
+    }
+
+    fn tabs_status(&self, cast: &Cast) -> String {
+        let mut parts = Vec::with_capacity(self.tabs.len());
+        for index in 0..self.tabs.len() {
+            let (name, dirty) = if index == self.tab_at {
+                (tab_name(cast), self.dirty)
+            } else {
+                let Some(tab) = self.tabs[index].as_ref() else {
+                    continue;
+                };
+                (tab_name(&tab.cast), tab.state.dirty)
+            };
+            let star = if dirty { "*" } else { "" };
+            let item = format!("{} {}{}", index + 1, name, star);
+            if index == self.tab_at {
+                parts.push(format!("> {}", item));
+            } else {
+                parts.push(item);
+            }
+        }
+        parts.join("  ")
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.dirty
+            || self
+                .tabs
+                .iter()
+                .flatten()
+                .any(|tab| tab.state.dirty)
+    }
+
+    fn other_tabs_dirty(&self) -> bool {
+        self.tabs
+            .iter()
+            .enumerate()
+            .any(|(index, slot)| {
+                index != self.tab_at
+                    && slot
+                        .as_ref()
+                        .map(|tab| tab.state.dirty)
+                        .unwrap_or(false)
+            })
+    }
+
+    fn save_active(
+        &mut self,
+        cast: &mut Cast,
+        new_path: Option<&str>,
+    ) -> Result<(), String> {
+        save_cast_to(cast, new_path)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn save_all_dirty(&mut self, cast: &mut Cast) -> Result<(), String> {
+        for index in 0..self.tabs.len() {
+            if index == self.tab_at {
+                if self.dirty {
+                    self.save_active(cast, None)
+                        .map_err(|e| format!("{}: {}", tab_name(cast), e))?;
+                }
+            } else if self.tabs[index]
+                .as_ref()
+                .map(|tab| tab.state.dirty)
+                .unwrap_or(false)
+            {
+                let tab = self.tabs[index].as_mut().unwrap();
+                save_cast_to(&mut tab.cast, None)
+                    .map_err(|e| format!("{}: {}", tab_name(&tab.cast), e))?;
+                tab.state.dirty = false;
+            }
+        }
+        Ok(())
     }
 
     fn invalidate_timeline(&mut self) {
@@ -170,6 +510,7 @@ impl App {
 
         self.total_ms = cast.total_ms();
         self.current_ms = s.clamp(0, self.total_ms);
+        self.dirty = true;
         self.mode = Mode::Normal;
         self.search_state = None;
         self.invalidate_timeline();
@@ -282,6 +623,7 @@ impl App {
     fn finish_history_change(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         self.total_ms = cast.total_ms();
         self.current_ms = self.current_ms.min(self.total_ms);
+        self.dirty = true;
         self.search_state = None;
         self.invalidate_timeline();
         self.cache_allowed = false;
@@ -400,9 +742,31 @@ impl App {
         // 下一次按键后恢复普通底栏
         self.message = None;
         self.status_message = None;
-        if code == KeyCodeLike::CtrlC {
-            self.exit = true;
-            return Ok(Action::Quit);
+        match code {
+            KeyCodeLike::CtrlC => {
+                self.exit = true;
+                return Ok(Action::Quit);
+            }
+            KeyCodeLike::CtrlT => {
+                let scratch = Cast::scratch(PathBuf::new());
+                self.push_new_tab(cast, scratch)?;
+                return Ok(Action::Continue);
+            }
+            KeyCodeLike::CtrlN => {
+                self.tab_next(cast, true)?;
+                return Ok(Action::Continue);
+            }
+            KeyCodeLike::CtrlP => {
+                self.tab_next(cast, false)?;
+                return Ok(Action::Continue);
+            }
+            KeyCodeLike::CtrlW => {
+                if let Some(action) = self.close_tab(cast, false)? {
+                    return Ok(action);
+                }
+                return Ok(Action::Continue);
+            }
+            _ => {}
         }
 
         match self.mode {
@@ -834,11 +1198,168 @@ impl App {
                 self.mode = Mode::Normal;
                 let mut parts = line.split_whitespace();
                 let name = parts.next().unwrap_or("");
+                let args: Vec<&str> = parts.collect();
+                match name {
+                    "tabnew" => {
+                        match args.as_slice() {
+                            [] => {
+                                let scratch = Cast::scratch(PathBuf::new());
+                                if let Err(e) = self.push_new_tab(cast, scratch) {
+                                    self.message = Some(e);
+                                }
+                            }
+                            [path] => {
+                                if let Err(e) = self.open_tab_path(cast, path) {
+                                    self.message = Some(e);
+                                }
+                            }
+                            _ => self.message = Some("invalid arguments".to_string()),
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "tabnext" | "tabprev" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else if let Err(e) = self.tab_next(cast, name == "tabnext") {
+                            self.message = Some(e);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "tab" => {
+                        if args.len() != 1 {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            let target = args[0].parse::<usize>().ok();
+                            if let Some(index) = target.filter(|n| (1..=self.tabs.len()).contains(n)) {
+                                if let Err(e) = self.switch_tab(cast, index - 1) {
+                                    self.message = Some(e);
+                                }
+                            } else {
+                                self.message = Some(format!(
+                                    "tab: number must be in 1..={}",
+                                    self.tabs.len()
+                                ));
+                            }
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "tabs" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            self.status_message = Some(self.tabs_status(cast));
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "tabclose" | "tabclose!" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else if let Some(action) =
+                            self.close_tab(cast, name == "tabclose!")?
+                        {
+                            return Ok(action);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "e" => {
+                        if args.len() != 1 {
+                            self.message = Some("invalid arguments".to_string());
+                        } else if let Err(e) = self.open_tab_path(cast, args[0]) {
+                            self.message = Some(e);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "w" | "write" => {
+                        let result = match args.as_slice() {
+                            [] => self.save_active(cast, None),
+                            [path] => self.save_active(cast, Some(path)),
+                            _ => {
+                                self.message = Some("invalid arguments".to_string());
+                                return Ok(Action::Continue);
+                            }
+                        };
+                        if let Err(e) = result {
+                            self.message = Some(e);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "q" | "quit" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else if self.any_dirty() {
+                            self.message = Some(
+                                "unsaved changes: use :q!, :w, or :wqa".to_string(),
+                            );
+                        } else {
+                            self.exit = true;
+                            return Ok(Action::Quit);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "q!" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            self.exit = true;
+                            return Ok(Action::Quit);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "wq" | "write-quit" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            match self.save_active(cast, None) {
+                                Ok(()) => {
+                                    if self.other_tabs_dirty() {
+                                        self.message = Some(
+                                            "other tabs have unsaved changes: use :wqa or :wq!"
+                                                .to_string(),
+                                        );
+                                    } else {
+                                        self.exit = true;
+                                        return Ok(Action::Quit);
+                                    }
+                                }
+                                Err(e) => self.message = Some(e),
+                            }
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "wq!" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            match self.save_active(cast, None) {
+                                Ok(()) => {
+                                    self.exit = true;
+                                    return Ok(Action::Quit);
+                                }
+                                Err(e) => self.message = Some(e),
+                            }
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "wqa" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            match self.save_all_dirty(cast) {
+                                Ok(()) => {
+                                    self.exit = true;
+                                    return Ok(Action::Quit);
+                                }
+                                Err(e) => self.message = Some(e),
+                            }
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    _ => {}
+                }
                 let Some(spec) = verbs::lookup_colon(name) else {
                     self.message = Some("unknown command".to_string());
                     return Ok(Action::Continue);
                 };
-                let args: Vec<&str> = parts.collect();
                 if spec.id == VerbId::Set {
                     self.execute_set(&args);
                     return Ok(Action::Continue);
@@ -865,6 +1386,66 @@ impl App {
         } else {
             None
         }
+    }
+}
+
+fn tab_name(cast: &Cast) -> String {
+    if cast.path.as_os_str().is_empty() {
+        return "scratch".to_string();
+    }
+    cast.path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cast.path.display().to_string())
+}
+
+fn expand_tilde(input: &str) -> PathBuf {
+    if input == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home);
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(input)
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return path;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn save_cast_to(cast: &mut Cast, new_path: Option<&str>) -> Result<(), String> {
+    if let Some(raw) = new_path {
+        let path = expand_tilde(raw);
+        let old_path = std::mem::replace(&mut cast.path, path);
+        match cast.save() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                cast.path = old_path;
+                Err(err)
+            }
+        }
+    } else {
+        if cast.path.as_os_str().is_empty() {
+            return Err("no file name (use :w <path>)".to_string());
+        }
+        cast.save()
     }
 }
 
@@ -1013,6 +1594,10 @@ pub enum KeyCodeLike {
     Char(char),
     CtrlC,
     CtrlR,
+    CtrlT,
+    CtrlN,
+    CtrlP,
+    CtrlW,
     Enter,
     Esc,
     Backspace,
@@ -1675,6 +2260,377 @@ mod tests {
     }
 
     #[test]
+    fn tab_new_cycle_number_duplicate_and_close() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.tab_index(), 0);
+
+        press(&mut app, &mut cast, KeyCodeLike::CtrlT);
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.tab_index(), 1);
+        assert!(cast.path.as_os_str().is_empty());
+        assert!(cast.events.is_empty());
+        assert_eq!(app.total_ms, 0);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.bottom_title(&cast).as_deref(), Some("[2/2] scratch"));
+
+        press(&mut app, &mut cast, KeyCodeLike::CtrlT);
+        assert_eq!(app.tab_count(), 3);
+        assert_eq!(app.tab_index(), 2);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlP);
+        assert_eq!(app.tab_index(), 1);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert_eq!(app.tab_index(), 2);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert_eq!(app.tab_index(), 0);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlP);
+        assert_eq!(app.tab_index(), 2);
+
+        run_command(&mut app, &mut cast, "tab 1");
+        assert_eq!(app.tab_index(), 0);
+        run_command(&mut app, &mut cast, "tab 99");
+        assert!(app.message.as_deref().unwrap_or("").contains("1..=3"));
+        assert_eq!(app.tab_index(), 0);
+        run_command(&mut app, &mut cast, "tab x");
+        assert!(app.message.as_deref().unwrap_or("").contains("1..=3"));
+
+        run_command(&mut app, &mut cast, "tabs");
+        let status = app.status_message.as_deref().unwrap_or("");
+        assert!(status.contains("> 1 "), "status: {}", status);
+        assert!(status.contains("2 scratch"), "status: {}", status);
+
+        // 关闭最后一个 tab 时退出
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        let action = press(&mut app, &mut cast, KeyCodeLike::CtrlW);
+        assert!(matches!(action, Action::Quit));
+        assert!(app.exit);
+    }
+
+    #[test]
+    fn tab_duplicate_paths_and_tabclose_dirty_guard() {
+        let path = temp_path("tab_dup.cast");
+        std::fs::write(&path, timeline_cast().to_v3_string().unwrap()).unwrap();
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        run_command(&mut app, &mut cast, &format!("tabnew {}", path.display()));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.tab_index(), 1);
+        assert_eq!(cast.path, path);
+        assert_eq!(cast.events.len(), timeline_cast().events.len());
+
+        run_command(&mut app, &mut cast, "tab 1");
+        assert_eq!(app.tab_index(), 0);
+        run_command(&mut app, &mut cast, &format!("e {}", path.display()));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.tab_index(), 1);
+        run_command(&mut app, &mut cast, &format!("tabnew {}", path.display()));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.tab_index(), 1);
+
+        // 当前 tab 修改后 :tabclose 拒绝,:tabclose! 丢弃并切回另一 tab
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert!(app.dirty);
+        run_command(&mut app, &mut cast, "tabclose");
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(":tabclose!"));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.tab_index(), 1);
+        run_command(&mut app, &mut cast, "tabclose!");
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.tab_index(), 0);
+        assert_eq!(cast.path, Path::new("x.cast"));
+        assert!(!app.dirty);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tab_switch_isolates_state_and_shared_register() {
+        let cast_a = timeline_cast();
+        let cast_b = timeline_cast();
+        let mut cast = cast_a;
+        let mut app = App::new(&cast);
+        app.add_parked_tab(cast_b);
+        let a_events = cast.events.clone();
+
+        // A yank 片段并保留 pattern/位置
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        app.last_pattern = Some("needle".to_string());
+        assert_eq!(app.register.as_ref().unwrap().duration_ms, 500);
+        assert_eq!(app.current_ms, 1000);
+        let a_index = app.timeline_index.clone();
+        assert!(a_index.is_some() || app.cache_allowed);
+
+        // 切到 B:位置、pattern、undo、dirty 独立;register 共享
+        run_command(&mut app, &mut cast, "tab 2");
+        assert_eq!(app.tab_index(), 1);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(cast.events, a_events);
+        assert_eq!(app.current_ms, 0);
+        assert_eq!(app.total_ms, 2000);
+        assert!(app.gaps.is_empty());
+        assert!(app.undo_stack.is_empty());
+        assert!(app.last_pattern.is_none());
+        assert!(!app.dirty);
+        assert!(app.register.is_some());
+        assert_eq!(app.register.as_ref().unwrap().duration_ms, 500);
+
+        // B paste 修改不影响 A
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        assert_eq!(app.total_ms, 2500);
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.len(), 1);
+        let b_events = cast.events.clone();
+        assert_ne!(b_events, a_events);
+
+        // 切回 A:原文档/状态/位置保留,修改隔离
+        run_command(&mut app, &mut cast, "tab 1");
+        assert_eq!(app.tab_index(), 0);
+        assert_eq!(cast.events, a_events);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.total_ms, 2000);
+        assert!(app.undo_stack.is_empty());
+        assert!(app.gaps.is_empty());
+        assert_eq!(app.last_pattern.as_deref(), Some("needle"));
+        assert!(!app.dirty);
+        assert_eq!(app.register.as_ref().unwrap().duration_ms, 500);
+        assert_eq!(app.tab_count(), 2);
+
+        run_command(&mut app, &mut cast, "tab 2");
+        assert_eq!(cast.events, b_events);
+        assert_eq!(app.total_ms, 2500);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // 播放中切换会暂停,切回后帧正确
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        app.add_parked_tab(timeline_cast());
+        let t0 = Instant::now();
+        app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        app.tick(&cast, t0 + std::time::Duration::from_millis(1000))
+            .unwrap();
+        assert!(app.playing);
+        assert_eq!(app.current_ms, 1000);
+        run_command(&mut app, &mut cast, "tab 2");
+        assert!(!app.playing);
+        assert!(app.anchor_instant.is_none());
+        assert_eq!(app.current_ms, 0);
+        run_command(&mut app, &mut cast, "tab 1");
+        assert!(!app.playing);
+        assert_eq!(app.current_ms, 1000);
+        let mut expected = Replay::new(&cast);
+        expected.seek(&cast.events, &cast.header, 1000).unwrap();
+        assert_eq!(app.replay.vt.dump(), expected.vt.dump());
+    }
+
+    #[test]
+    fn tab_dirty_and_quit_guards() {
+        let path_a = temp_path("guard_a.cast");
+        let path_b = temp_path("guard_b.cast");
+        let text = timeline_cast().to_v3_string().unwrap();
+        std::fs::write(&path_a, &text).unwrap();
+        std::fs::write(&path_b, &text).unwrap();
+
+        // 单 tab dirty 时 :q 拒绝,:wq 保存后退出
+        let mut cast = Cast::load(&path_a).unwrap();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+        assert!(app.dirty);
+        run_command(&mut app, &mut cast, "q");
+        assert!(app.message.as_deref().unwrap_or("").contains(":q!"));
+        assert!(!app.exit);
+        let action = run_command(&mut app, &mut cast, "wq");
+        assert!(matches!(action, Action::Quit));
+        assert!(!app.dirty);
+        assert_ne!(std::fs::read_to_string(&path_a).unwrap(), text);
+
+        // 两个 tab 都 dirty: :wq 保存当前但拒绝退出,:wqa 保存全部后退出
+        std::fs::write(&path_a, &text).unwrap();
+        let mut cast = Cast::load(&path_a).unwrap();
+        let mut app = App::new(&cast);
+        app.add_parked_tab(Cast::load(&path_b).unwrap());
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+        run_command(&mut app, &mut cast, "tab 2");
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert!(app.dirty);
+        run_command(&mut app, &mut cast, "tab 1");
+        assert!(app.dirty);
+        run_command(&mut app, &mut cast, "wq");
+        assert!(!app.exit);
+        assert!(app.message.as_deref().unwrap_or("").contains(":wqa"));
+        assert!(app.message.as_deref().unwrap_or("").contains(":wq!"));
+        assert!(!app.dirty);
+        let action = run_command(&mut app, &mut cast, "wqa");
+        assert!(matches!(action, Action::Quit));
+        assert_ne!(std::fs::read_to_string(&path_a).unwrap(), text);
+        assert_ne!(std::fs::read_to_string(&path_b).unwrap(), text);
+
+        // :wq! 只保存当前 tab 并丢弃其他 tab 的改动
+        std::fs::write(&path_a, &text).unwrap();
+        std::fs::write(&path_b, &text).unwrap();
+        let mut cast = Cast::load(&path_a).unwrap();
+        let mut app = App::new(&cast);
+        app.add_parked_tab(Cast::load(&path_b).unwrap());
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+        run_command(&mut app, &mut cast, "tab 2");
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        let action = run_command(&mut app, &mut cast, "wq!");
+        assert!(matches!(action, Action::Quit));
+        assert_eq!(std::fs::read_to_string(&path_a).unwrap(), text);
+        assert_ne!(std::fs::read_to_string(&path_b).unwrap(), text);
+
+        // :q! 丢弃所有改动且不写盘
+        std::fs::write(&path_b, &text).unwrap();
+        let mut cast = Cast::load(&path_a).unwrap();
+        let mut app = App::new(&cast);
+        app.add_parked_tab(Cast::load(&path_b).unwrap());
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+        let action = run_command(&mut app, &mut cast, "q!");
+        assert!(matches!(action, Action::Quit));
+        assert_eq!(std::fs::read_to_string(&path_a).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), text);
+
+        // 保存失败保持 dirty
+        let mut cast = sample_cast();
+        cast.path = PathBuf::from(&path_a).join("missing_dir");
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+        run_command(&mut app, &mut cast, "w");
+        assert!(app.message.as_deref().unwrap_or("").contains("save failed"));
+        assert!(app.dirty);
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn scratch_tab_paste_workflow_and_save_as() {
+        let cast_a = timeline_cast();
+        let cast_b = timeline_cast();
+        let mut cast = cast_a;
+        let mut app = App::new(&cast);
+        app.add_parked_tab(cast_b);
+
+        // A yank (0,500],B yank (500,1000]
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        assert_eq!(app.register.as_ref().unwrap().duration_ms, 500);
+        run_command(&mut app, &mut cast, "tab 2");
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        assert_eq!(app.register.as_ref().unwrap().duration_ms, 500);
+
+        // scratch 中先 p 再 P,再 save-as
+        run_command(&mut app, &mut cast, "tabnew");
+        assert_eq!(app.tab_count(), 3);
+        assert_eq!(app.tab_index(), 2);
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        assert_eq!(app.total_ms, 500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('P'));
+        assert_eq!(app.total_ms, 1000);
+        assert!(app.dirty);
+        assert_eq!(app.bottom_title(&cast).as_deref(), Some("[3/3] scratch*"));
+
+        // scratch 无路径 :w 报错
+        run_command(&mut app, &mut cast, "w");
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(":w <path>"));
+        assert!(app.dirty);
+
+        let out_path = temp_path("scratch_out.cast");
+        let cmd = format!("w {}", out_path.display());
+        run_command(&mut app, &mut cast, &cmd);
+        assert!(app.message.is_none(), "message={:?}", app.message);
+        assert!(!app.dirty);
+        assert_eq!(cast.path, out_path);
+        let saved_events = cast.events.clone();
+        let reloaded = Cast::load(&out_path).unwrap();
+        assert_eq!(reloaded.events, saved_events);
+        for t in [0, 250, 500, 750, 1000] {
+            let mut in_mem = Replay::new(&cast);
+            in_mem.seek(&cast.events, &cast.header, t).unwrap();
+            let mut from_disk = Replay::new(&reloaded);
+            from_disk
+                .seek(&reloaded.events, &reloaded.header, t)
+                .unwrap();
+            assert_eq!(in_mem.vt.dump(), from_disk.vt.dump(), "t={}", t);
+        }
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn tabnew_nonexistent_path_and_parent_error() {
+        let dir = temp_path("newtabs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_path = dir.join("new.cast");
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        run_command(&mut app, &mut cast, &format!("tabnew {}", new_path.display()));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.tab_index(), 1);
+        assert_eq!(cast.path, new_path);
+        assert!(cast.events.is_empty());
+        assert_eq!(app.total_ms, 0);
+        assert!(!new_path.exists());
+        run_command(&mut app, &mut cast, "w");
+        assert!(new_path.exists());
+        assert!(!app.dirty);
+
+        let missing_parent = dir.join("missing").join("x.cast");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("tabnew {}", missing_parent.display()),
+        );
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("parent directory"));
+        assert_eq!(app.tab_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn compressed_cut_transforms_gaps() {
         let mut cast = timeline_cast();
         let mut app = App::new(&cast);
@@ -1919,15 +2875,18 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         let mut cast = Cast::load(&path).unwrap();
 
-        // 修改内存后 :q 退出不应写盘
+        // 修改内存后 :q 被 dirty 保护拒绝,:q! 丢弃改动退出且不写盘
         let mut app = App::new(&cast);
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         press(&mut app, &mut cast, KeyCodeLike::Char('D'));
-        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
-        press(&mut app, &mut cast, KeyCodeLike::Char('q'));
-        let action = press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(app.dirty);
+        run_command(&mut app, &mut cast, "q");
+        assert!(app.message.as_deref().unwrap_or("").contains(":q!"));
+        assert!(!app.exit);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let action = run_command(&mut app, &mut cast, "q!");
         assert!(matches!(action, Action::Quit));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
@@ -2569,7 +3528,7 @@ mod tests {
             "seek-forward 1 2",
             "undo -1",
             "next abc",
-            "write 1",
+            "write 1 2",
             "quit extra",
         ] {
             let mut app = App::new(&cast);

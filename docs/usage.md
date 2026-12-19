@@ -1,7 +1,7 @@
 # Usage
 
 ```text
-asciinema-vim <file.cast>
+asciinema-vim <file.cast> [file.cast ...]
 asciinema-vim --version
 asciinema-vim --help
 ```
@@ -17,7 +17,7 @@ asciinema-vim doctor --json
 
 Screenshots and GIFs are rendered and encoded natively in Rust without ffmpeg; MP4 and WebM send native-rendered RGBA frames to ffmpeg for encoding only. Options, timing semantics, themes, resize behavior, and doctor output are documented in [export.md](export.md).
 
-`asciinema-vim` opens an asciicast v3 recording and starts paused at `0.000s`. The terminal enters alternate screen with raw input and restores it on exit, panic, `:q`, `:quit`, `:wq`, `:write-quit`, or `Ctrl+C`.
+`asciinema-vim` opens one or more asciicast v3 recordings; the first file is the active tab and remaining files are opened as parked tabs. It starts paused at `0.000s`. The terminal enters alternate screen with raw input and restores it on exit, panic, confirmed quit commands, or `Ctrl+C`.
 
 ## Bottom bar
 
@@ -107,6 +107,17 @@ Gap metadata is not written to the cast file: saving records the rendered blank 
 
 `u` undoes deletions, cuts, and pastes and `Ctrl+R` redoes them, restoring both events and session gaps; both accept counts. Visual and command modes do not bind them.
 
+## Tabs and dirty state
+
+Multiple cast documents can be open as tabs in one process. Each tab owns its cast events/path, timeline position, gaps, undo/redo history, search pattern/hit cache, timeline index/cache flag, Visual endpoints, gap ladder index, and dirty flag. The unnamed yank register and configuration (`:set`) are shared across all tabs. Switching tabs saves the current position, resets mode to Normal, clears command/search prompts and completion/count/message state, pauses playback, rebuilds replay at the tab's time, and forces the renderer to redraw from scratch. When more than one tab is open the bottom bar starts with `[i/N] name` and appends `*` when the active tab is dirty; `name` is the file name or `scratch`.
+
+- `Ctrl-t` / `:tabnew` creates a new scratch tab (80x24, empty timeline, no path, shown as `scratch`), useful for pasting combinations.
+- `:tabnew <path>` / `:e <path>` switches to an already-open path (canonical normalized comparison), loads an existing file into a new tab, or creates a new scratch tab bound to that path when the file does not exist; the parent directory must exist.
+- `Ctrl-n` / `Ctrl-p` / `:tabnext` / `:tabprev` cycle tabs; `:tab <n>` switches 1-based with range errors; `:tabs` shows `> 1 name*  2 name` style status.
+- `Ctrl-w` / `:tabclose` closes the current tab, refusing when dirty unless `:tabclose!` is used; closing the last tab exits the editor.
+
+Editing commands `d`, `D`, `p`, `P`, undo, and redo mark the active tab dirty; `y`, search, seek, playback, and `:set` do not. `:w` saves the current tab (or `:w <path>` saves to a new path, updating the tab path and clearing dirty; `~` is expanded). Saving failures keep the tab dirty. Quit commands protect unsaved tabs: `:q`/`:quit` refuse while any tab is dirty, `:q!` discards all changes and exits, `:wq` saves the current tab and exits only when other tabs are clean (otherwise it refuses and suggests `:wqa` / `:wq!`), `:wq!` saves the current tab and discards other dirty tabs, and `:wqa` saves all dirty tabs in order, stopping at the first failure. `Ctrl+C` remains an immediate terminal-restore escape that discards changes. Saved files contain only events; gaps and the yank register are session-only.
+
 ## Search
 
 Press `/` in normal mode to enter a literal search pattern. The pattern is case-sensitive and matches within a logical line: soft-wrapped physical rows are joined without a separator, while hard newlines separate logical lines so a single-line pattern cannot cross them. Wide character tails are skipped and styled text matches by its rendered characters. Empty input cancels the prompt.
@@ -134,12 +145,21 @@ Press `:` from normal mode. The command line accepts ASCII visible characters on
 | `:search-prev [count]` | `:prev` | Same as `[count]N` |
 | `:undo [count]` | | Same as `[count]u` |
 | `:redo [count]` | | Same as `[count]Ctrl+R` |
-| `:write` | `:w` | Save the current timeline atomically |
-| `:quit` | `:q` | Quit without saving |
-| `:write-quit` | `:wq` | Save and exit |
+| `:write [path]` | `:w` | Save the current tab atomically, optionally save-as path |
+| `:quit` | `:q` | Quit when no tab is dirty |
+| `:q!` | | Discard all changes and quit |
+| `:write-quit` | `:wq` | Save current tab and exit if other tabs are clean |
+| `:wq!` | | Save current tab, discard other tabs, and exit |
+| `:wqa` | | Save all dirty tabs and exit |
+| `:tabnew [path]` | | Open a scratch or file tab, or switch to existing path |
+| `:tab <n>` | | Switch to 1-based tab number |
+| `:tabnext` / `:tabprev` | | Cycle tabs |
+| `:tabs` | | Show tab list and dirty markers |
+| `:tabclose[!]` | | Close current tab, `!` discards unsaved changes |
+| `:e <path>` | | Open/switch to file tab (same as `:tabnew <path>`) |
 | `:set [option [value]]` | | Query or set a runtime option |
 
-Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
+Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`, `:w /tmp/out.cast` saves the current tab under a new path, and `:tabnew /tmp/scratch.cast` opens a new bound scratch tab. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
 
 Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
 

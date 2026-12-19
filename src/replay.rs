@@ -27,6 +27,18 @@ impl Replay {
         }
     }
 
+    pub(crate) fn placeholder() -> Replay {
+        let vt = Vt::builder()
+            .size(1, 1)
+            .scrollback_limit(0)
+            .build();
+        Replay {
+            vt,
+            applied: 0,
+            t_ms: 0,
+        }
+    }
+
     // 从 0 重置全部状态,供剪切或撤销后使用
     pub fn reset(&mut self, header: &Header) {
         self.vt = new_vt(header.cols, header.rows);

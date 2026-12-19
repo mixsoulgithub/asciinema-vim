@@ -258,7 +258,7 @@ pub fn write_init_config(path: Option<&Path>, force: bool) -> Result<PathBuf, St
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliArgs {
-    pub file: Option<PathBuf>,
+    pub files: Vec<PathBuf>,
     pub help: bool,
     pub version: bool,
     pub config: Option<PathBuf>,
@@ -299,12 +299,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown option {}", other));
             }
-            other => {
-                if parsed.file.is_some() {
-                    return Err(format!("unexpected argument {}", other));
-                }
-                parsed.file = Some(PathBuf::from(other));
-            }
+            other => parsed.files.push(PathBuf::from(other)),
         }
         i += 1;
     }
@@ -496,7 +491,15 @@ mod tests {
             .collect();
         let cli = parse_cli(&args).unwrap();
         assert!(cli.no_config);
-        assert_eq!(cli.file, Some(PathBuf::from("a.cast")));
+        assert_eq!(cli.files, vec![PathBuf::from("a.cast")]);
+        let args: Vec<String> = ["a.cast", "b.cast"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_cli(&args).unwrap().files,
+            vec![PathBuf::from("a.cast"), PathBuf::from("b.cast")]
+        );
 
         let args: Vec<String> = ["--config", "x.ini", "--no-config"]
             .iter()
@@ -522,7 +525,7 @@ mod tests {
         let args: Vec<String> = ["--print-config"].iter().map(|s| s.to_string()).collect();
         let cli = parse_cli(&args).unwrap();
         assert!(cli.print_config);
-        assert!(cli.file.is_none());
+        assert!(cli.files.is_empty());
 
         let args: Vec<String> = ["--bogus"].iter().map(|s| s.to_string()).collect();
         assert!(parse_cli(&args).unwrap_err().contains("unknown option"));

@@ -30,7 +30,7 @@ Normal and Visual keys share one verb registry:
 | `goto-end` | `G` | `G` | Ignore count |
 | `goto-percent` | `%` | `%` | Jump to `count%` of total duration (clamped to 100%) |
 
-Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
+Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. Tab keys `Ctrl+t`, `Ctrl+n`, `Ctrl+p`, and `Ctrl+w` are global and work from any mode. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
 In Visual mode, `d` deletes `(start, end]` while preserving the total timeline duration: the deleted range shows a blank default terminal screen, and frames at and after `end` match the original timeline. `D` performs the legacy compressed cut, removing the range and shifting later events earlier. Both exit Visual mode and set `current_ms` to `start`; counts are ignored.
 
@@ -76,9 +76,18 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | `search-prev [count]` | `prev` |
 | `undo [count]` | |
 | `redo [count]` | |
-| `write` | `w` |
+| `write [path]` | `w` |
 | `quit` | `q` |
+| `q!` | |
 | `write-quit` | `wq` |
+| `wq!` | |
+| `wqa` | |
+| `tabnew [path]` | |
+| `tab <n>` | |
+| `tabnext` / `tabprev` | |
+| `tabs` | |
+| `tabclose[!]` | |
+| `e <path>` | |
 | `set [option [value]]` | |
 
 Unknown commands show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
@@ -87,7 +96,13 @@ Unknown commands show `E: unknown command`; malformed or extra arguments show `E
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+C` | Restore the terminal and quit immediately from any mode |
+| `Ctrl+t` | New scratch tab |
+| `Ctrl+n` | Next tab (cycles) |
+| `Ctrl+p` | Previous tab (cycles) |
+| `Ctrl+w` | Close current tab (refuses when dirty unless `:tabclose!`) |
+| `Ctrl+C` | Restore the terminal and quit immediately from any mode, discarding changes |
+
+Tab switching always returns to Normal mode, clears prompts/completion/counts/messages, pauses playback, and forces a full redraw. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
 
 ## Gap ladder
 
