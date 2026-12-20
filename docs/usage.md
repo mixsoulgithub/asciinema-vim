@@ -107,6 +107,16 @@ Gap metadata is not written to the cast file: saving records the rendered blank 
 
 `u` undoes deletions, cuts, and pastes and `Ctrl+R` redoes them, restoring both events and session gaps; both accept counts. Visual and command modes do not bind them.
 
+## Interactive export
+
+The editor can export the current tab's in-memory timeline (including unsaved deletions, gaps, and pastes) without reloading the source file. In Normal mode `:` opens the command line as before; in Visual mode `:` also opens the command line while preserving the anchor/cursor selection, `Esc` or empty `Enter` returns to the exact Visual state, and nonempty `Enter` executes the command and returns to Normal.
+
+- `:export-video <path>` exports the whole current tab timeline `[0, total_ms]` in Normal mode, or the Visual selection `[min(anchor, cursor), max(anchor, cursor)]` in Visual mode (selection must be nonempty). The extension selects `.gif`, `.mp4`, or `.webm`; rendering uses CLI defaults (theme/header, default 15 fps, fonts) and invalid extensions, empty timelines, or invalid ranges fail before entering read-only and create no output.
+- `:export-frame <path>` exports one frame using `.png`/`.jpg`/`.jpeg`/`.webp`: Normal uses `current_ms`, Visual uses `cursor_ms`.
+- Exports run on a background worker and show progress/status in the bottom bar (`exporting video 42%` or `exporting frame`). Success shows `exported <path>`, failure shows `E: export failed: <message>`, and cancellation shows `export cancelled`. Output is written to a temporary file in the target directory and atomically renamed only on success; failures/cancellations remove the temporary file. `~` in output paths is expanded, and exports never overwrite the source `.cast` because extensions are validated.
+- Only one export runs at a time; starting another reports `E: export already running`. The workspace is read-only while exporting: navigation/seeking/frame stepping/gap changes, playback, Visual mode movement, search/`n`/`N`, `y`, `:` input, `:set`, `:tabs`/tab switching commands, and `:export-cancel` are allowed. Editing commands (`d`, `D`, `p`, `P`, undo/redo), saves (`:w`, `:wq`, `:wqa`), `:tabnew`/`:e`/`:tabclose`/`Ctrl+t`/`Ctrl+w`, and quit commands are refused with `E: read-only during export` (quit commands report `E: export in progress`). Tab switching remains allowed and the task continues; completion/failure messages appear on whichever tab is active then.
+- `:export-cancel` requests cancellation; the worker stops at the next frame/encoding boundary, terminates and reaps ffmpeg, removes the temporary output, and after joining the main thread clears read-only and shows `export cancelled`. During export `Ctrl+C` cancels and exits after cleanup/join; without an active export it immediately restores the terminal and quits.
+
 ## Tabs and dirty state
 
 Multiple cast documents can be open as tabs in one process. Each tab owns its cast events/path, timeline position, gaps, undo/redo history, search pattern/hit cache, timeline index/cache flag, Visual endpoints, gap ladder index, and dirty flag. The unnamed yank register and configuration (`:set`) are shared across all tabs. Switching tabs saves the current position, resets mode to Normal, clears command/search prompts and completion/count/message state, pauses playback, rebuilds replay at the tab's time, and forces the renderer to redraw from scratch. When more than one tab is open the bottom bar starts with `[i/N] name` and appends `*` when the active tab is dirty; `name` is the file name or `scratch`.
@@ -157,6 +167,9 @@ Press `:` from normal mode. The command line accepts ASCII visible characters on
 | `:tabs` | | Show tab list and dirty markers |
 | `:tabclose[!]` | | Close current tab, `!` discards unsaved changes |
 | `:e <path>` | | Open/switch to file tab (same as `:tabnew <path>`) |
+| `:export-video <path>` | | Export current tab or Visual selection to video |
+| `:export-frame <path>` | | Export current frame to an image |
+| `:export-cancel` | | Cancel the active background export |
 | `:set [option [value]]` | | Query or set a runtime option |
 
 Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`, `:w /tmp/out.cast` saves the current tab under a new path, and `:tabnew /tmp/scratch.cast` opens a new bound scratch tab. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.

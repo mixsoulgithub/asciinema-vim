@@ -98,45 +98,46 @@ pub(crate) fn frame_delays_cs(frames: usize, fps: u32) -> Vec<u16> {
     delays
 }
 
-pub fn run_video(args: &VideoArgs) -> Result<(), String> {
-    if !(MIN_VIDEO_FPS..=MAX_VIDEO_FPS).contains(&args.fps) {
+#[derive(Debug)]
+pub struct VideoOutput {
+    pub width: u32,
+    pub height: u32,
+    pub frames: usize,
+    pub format: VideoFormat,
+    pub ffmpeg_version: Option<String>,
+}
+
+// 内存 Cast 视频导出核心,不读写磁盘 timeline cache
+#[allow(clippy::too_many_arguments)]
+pub fn export_video_cast<C, P>(
+    cast: &Cast,
+    from_ms: i64,
+    to_ms: i64,
+    fps: u32,
+    output: &Path,
+    options: vt_render::RenderOptions,
+    ffmpeg: Option<&Path>,
+    cancel: &C,
+    progress: &mut P,
+) -> Result<VideoOutput, String>
+where
+    C: Fn() -> bool,
+    P: FnMut(usize, usize),
+{
+    if !(MIN_VIDEO_FPS..=MAX_VIDEO_FPS).contains(&fps) {
         return Err(format!(
             "--fps must be in {}..={}, got {}",
-            MIN_VIDEO_FPS, MAX_VIDEO_FPS, args.fps
+            MIN_VIDEO_FPS, MAX_VIDEO_FPS, fps
         ));
     }
-    let format = video_format(&args.output)?;
-    let cast = Cast::load(&args.cast)?;
-    if let Some(recovery) = &cast.recovered {
-        eprintln!("{}", recovery.message());
+    if cancel() {
+        return Err("export cancelled".to_string());
     }
-    let total_ms = cast.total_ms().max(0);
-    let from_ms = args.from_ms.unwrap_or(0).max(0);
-    let to_ms = args.to_ms.unwrap_or(total_ms);
-    if to_ms > total_ms {
-        return Err(format!(
-            "--to {}ms exceeds recording duration {}ms",
-            to_ms, total_ms
-        ));
-    }
-    if from_ms >= to_ms {
-        return Err(format!(
-            "invalid range: --from {}ms must be less than --to {}ms",
-            from_ms, to_ms
-        ));
-    }
-    let times = frame_times_ms(from_ms, to_ms, args.fps)?;
-    let options = super::build_render_options(
-        args.theme.as_deref(),
-        &cast.header,
-        args.font_size_px,
-        args.font_families.as_deref(),
-        args.line_height,
-    )?;
+    let format = video_format(output)?;
+    let times = frame_times_ms(from_ms, to_ms, fps)?;
     let mut renderer = vt_render::Renderer::new(options)?;
-    let cache_dir = crate::timeline::default_cache_dir();
-    let index = crate::timeline::load_or_build(&cast, cache_dir.as_deref(), true)?;
-    let mut replay = Replay::new(&cast);
+    let index = crate::timeline::TimelineIndex::build(&cast.events, &cast.header)?;
+    let mut replay = Replay::new(cast);
     replay
         .seek_with_index(&cast.events, &cast.header, from_ms, Some(&index))
         .map_err(|e| format!("replay error: {}", e))?;
@@ -159,52 +160,116 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
                 ));
             }
             encode_gif(
-                &args.output,
-                &cast,
+                output,
+                cast,
                 &mut renderer,
                 &mut replay,
                 &times,
-                args.fps,
+                fps,
                 canvas_cols,
                 canvas_rows,
                 pixel_size,
+                cancel,
+                progress,
             )?;
         }
         VideoFormat::Mp4 | VideoFormat::Webm => {
-            let info = probe_ffmpeg(args.ffmpeg.as_deref())?;
+            let info = probe_ffmpeg(ffmpeg)?;
             match format {
                 VideoFormat::Mp4 => info.require_mp4()?,
                 VideoFormat::Webm => info.require_webm()?,
                 VideoFormat::Gif => unreachable!(),
             }
+            let bg = renderer.options().theme.bg;
             encode_ffmpeg(
-                &args.output,
-                &cast,
+                output,
+                cast,
                 &mut renderer,
                 &mut replay,
                 &times,
-                args.fps,
+                fps,
                 canvas_cols,
                 canvas_rows,
                 pixel_size,
                 format,
                 &info,
+                bg,
+                cancel,
+                progress,
             )?;
             ffmpeg_info = Some(info);
         }
     }
+    let output_size = match format {
+        VideoFormat::Mp4 | VideoFormat::Webm => even_dimensions(pixel_size),
+        VideoFormat::Gif => pixel_size,
+    };
+    Ok(VideoOutput {
+        width: output_size.0,
+        height: output_size.1,
+        frames: times.len(),
+        format,
+        ffmpeg_version: ffmpeg_info.as_ref().map(|info| info.version_display()),
+    })
+}
+
+pub fn run_video(args: &VideoArgs) -> Result<(), String> {
+    if !(MIN_VIDEO_FPS..=MAX_VIDEO_FPS).contains(&args.fps) {
+        return Err(format!(
+            "--fps must be in {}..={}, got {}",
+            MIN_VIDEO_FPS, MAX_VIDEO_FPS, args.fps
+        ));
+    }
+    let _format = video_format(&args.output)?;
+    let cast = Cast::load(&args.cast)?;
+    if let Some(recovery) = &cast.recovered {
+        eprintln!("{}", recovery.message());
+    }
+    let total_ms = cast.total_ms().max(0);
+    let from_ms = args.from_ms.unwrap_or(0).max(0);
+    let to_ms = args.to_ms.unwrap_or(total_ms);
+    if to_ms > total_ms {
+        return Err(format!(
+            "--to {}ms exceeds recording duration {}ms",
+            to_ms, total_ms
+        ));
+    }
+    if from_ms >= to_ms {
+        return Err(format!(
+            "invalid range: --from {}ms must be less than --to {}ms",
+            from_ms, to_ms
+        ));
+    }
+    let options = super::build_render_options(
+        args.theme.as_deref(),
+        &cast.header,
+        args.font_size_px,
+        args.font_families.as_deref(),
+        args.line_height,
+    )?;
+    let output = export_video_cast(
+        &cast,
+        from_ms,
+        to_ms,
+        args.fps,
+        &args.output,
+        options,
+        args.ffmpeg.as_deref(),
+        &|| false,
+        &mut |_, _| {},
+    )?;
 
     let summary = json!({
         "output": args.output.display().to_string(),
-        "format": format.name(),
-        "width": pixel_size.0,
-        "height": pixel_size.1,
+        "format": output.format.name(),
+        "width": output.width,
+        "height": output.height,
         "from_ms": from_ms,
         "to_ms": to_ms,
         "duration_ms": to_ms - from_ms,
         "fps": args.fps,
-        "frames": times.len(),
-        "ffmpeg_version": ffmpeg_info.as_ref().map(|info| info.version_display()),
+        "frames": output.frames,
+        "ffmpeg_version": output.ffmpeg_version,
     });
     if args.json {
         print_json(&summary)?;
@@ -212,10 +277,10 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
         println!(
             "wrote {} ({}, {}x{}, {} frames @ {} fps, {}ms)",
             args.output.display(),
-            format.name(),
-            pixel_size.0,
-            pixel_size.1,
-            times.len(),
+            output.format.name(),
+            output.width,
+            output.height,
+            output.frames,
             args.fps,
             to_ms - from_ms
         );
@@ -223,7 +288,7 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn render_and_emit<F>(
+fn render_and_emit<F, C, P>(
     cast: &Cast,
     renderer: &mut vt_render::Renderer,
     replay: &mut Replay,
@@ -231,15 +296,22 @@ fn render_and_emit<F>(
     canvas_cols: usize,
     canvas_rows: usize,
     pixel_size: (u32, u32),
+    cancel: &C,
+    progress: &mut P,
     mut emit: F,
 ) -> Result<usize, String>
 where
     F: FnMut(&RgbaFrame, usize) -> Result<(), String>,
+    C: Fn() -> bool,
+    P: FnMut(usize, usize),
 {
     let mut last_frame: Option<RgbaFrame> = None;
     let mut last_applied: Option<usize> = None;
     let mut rendered = 0usize;
     for (index, &t_ms) in times.iter().enumerate() {
+        if cancel() {
+            return Err("export cancelled".to_string());
+        }
         replay
             .seek(&cast.events, &cast.header, t_ms)
             .map_err(|e| format!("replay error: {}", e))?;
@@ -261,12 +333,16 @@ where
             .as_ref()
             .ok_or_else(|| "no video frame rendered".to_string())?;
         emit(frame, index)?;
+        progress(index + 1, times.len());
+    }
+    if cancel() {
+        return Err("export cancelled".to_string());
     }
     Ok(rendered)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_gif(
+fn encode_gif<C, P>(
     target: &Path,
     cast: &Cast,
     renderer: &mut vt_render::Renderer,
@@ -276,7 +352,13 @@ fn encode_gif(
     canvas_cols: usize,
     canvas_rows: usize,
     pixel_size: (u32, u32),
-) -> Result<(), String> {
+    cancel: &C,
+    progress: &mut P,
+) -> Result<(), String>
+where
+    C: Fn() -> bool,
+    P: FnMut(usize, usize),
+{
     let width = u16::try_from(pixel_size.0)
         .map_err(|_| "GIF width exceeds 65535".to_string())?;
     let height = u16::try_from(pixel_size.1)
@@ -301,6 +383,8 @@ fn encode_gif(
             canvas_cols,
             canvas_rows,
             pixel_size,
+            cancel,
+            progress,
             |frame, index| {
                 scratch.clear();
                 scratch.extend_from_slice(&frame.pixels);
@@ -315,6 +399,9 @@ fn encode_gif(
         writer
             .flush()
             .map_err(|e| format!("failed writing {}: {}", tmp.display(), e))?;
+        if cancel() {
+            return Err("export cancelled".to_string());
+        }
         Ok(())
     })();
     match result {
@@ -326,11 +413,20 @@ fn encode_gif(
     }
 }
 
+// yuv420p 编码器要求宽高均为偶数
+pub(crate) fn even_dimensions(pixel_size: (u32, u32)) -> (u32, u32) {
+    (
+        pixel_size.0 + (pixel_size.0 % 2),
+        pixel_size.1 + (pixel_size.1 % 2),
+    )
+}
+
 pub(crate) fn build_ffmpeg_args(
     format: VideoFormat,
     info: &FfmpegInfo,
     pixel_size: (u32, u32),
     fps: u32,
+    bg: vt_render::Rgb,
     output: &Path,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
@@ -353,6 +449,16 @@ pub(crate) fn build_ffmpeg_args(
     args.extend(["-r"].iter().map(OsString::from));
     args.push(OsString::from(fps.to_string()));
     args.extend(["-i", "-"].iter().map(OsString::from));
+    // yuv420p 要求宽高为偶数, 奇数时在右/下补齐 1px 透明像素
+    let (even_w, even_h) = even_dimensions(pixel_size);
+    if (even_w, even_h) != pixel_size {
+        args.push(OsString::from("-vf"));
+        // 补齐像素使用终端背景色, 避免边缘出现杂色 1px 线
+        args.push(OsString::from(format!(
+            "pad={}:{}:0:0:color=0x{:02x}{:02x}{:02x}",
+            even_w, even_h, bg.r, bg.g, bg.b
+        )));
+    }
     match format {
         VideoFormat::Mp4 => args.extend(
             [
@@ -385,7 +491,7 @@ pub(crate) fn build_ffmpeg_args(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_ffmpeg(
+fn encode_ffmpeg<C, P>(
     target: &Path,
     cast: &Cast,
     renderer: &mut vt_render::Renderer,
@@ -397,10 +503,17 @@ fn encode_ffmpeg(
     pixel_size: (u32, u32),
     format: VideoFormat,
     info: &FfmpegInfo,
-) -> Result<(), String> {
+    bg: vt_render::Rgb,
+    cancel: &C,
+    progress: &mut P,
+) -> Result<(), String>
+where
+    C: Fn() -> bool,
+    P: FnMut(usize, usize),
+{
     let tmp = unique_temp_path(target)?;
     let result = (|| -> Result<(), String> {
-        let args = build_ffmpeg_args(format, info, pixel_size, fps, &tmp);
+        let args = build_ffmpeg_args(format, info, pixel_size, fps, bg, &tmp);
         let mut child = Command::new(&info.path)
             .args(&args)
             .stdin(Stdio::piped())
@@ -428,6 +541,8 @@ fn encode_ffmpeg(
             canvas_cols,
             canvas_rows,
             pixel_size,
+            cancel,
+            progress,
             |frame, _index| {
                 if (frame.width, frame.height) != pixel_size {
                     return Err(format!(
@@ -442,6 +557,11 @@ fn encode_ffmpeg(
         );
         drop(stdin);
 
+        let render_result = if render_result.is_ok() && cancel() {
+            Err("export cancelled".to_string())
+        } else {
+            render_result
+        };
         let wait_result = if render_result.is_ok() {
             Some(child.wait())
         } else {
@@ -565,6 +685,7 @@ mod tests {
             &info,
             (800, 480),
             15,
+            vt_render::Rgb::new(9, 2, 0),
             Path::new("/tmp/out.tmp"),
         )
         .into_iter()
@@ -577,12 +698,31 @@ mod tests {
         assert!(args.contains(&"libx264".to_string()));
         assert!(args.contains(&"mp4".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("/tmp/out.tmp"));
+        assert!(!args.contains(&"-vf".to_string()));
+
+        // yuv420p 奇数尺寸时补齐到偶数
+        assert_eq!(even_dimensions((2051, 1056)), (2052, 1056));
+        assert_eq!(even_dimensions((800, 481)), (800, 482));
+        let args: Vec<String> = build_ffmpeg_args(
+            VideoFormat::Mp4,
+            &info,
+            (2051, 1056),
+            15,
+            vt_render::Rgb::new(9, 2, 0),
+            Path::new("/tmp/out.tmp"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let vf_index = args.iter().position(|a| a == "-vf").unwrap();
+        assert_eq!(args[vf_index + 1], "pad=2052:1056:0:0:color=0x090200");
 
         let args: Vec<String> = build_ffmpeg_args(
             VideoFormat::Webm,
             &info,
             (16, 16),
             30,
+            vt_render::Rgb::new(9, 2, 0),
             Path::new("/tmp/out.tmp"),
         )
         .into_iter()
@@ -590,6 +730,96 @@ mod tests {
         .collect();
         assert!(args.contains(&"libvpx-vp9".to_string()));
         assert!(args.contains(&"webm".to_string()));
+    }
+
+    #[test]
+    fn export_video_cast_uses_memory_cast_progress_and_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "asciinema_vim_video_core_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "{\"version\":3,\"term\":{\"cols\":4,\"rows\":2}}\n[0, \"o\", \"A\"]\n[0.5, \"o\", \"B\"]\n[1.0, \"o\", \"C\"]\n";
+        let cast = Cast::parse(Path::new("/nonexistent/source.cast"), text).unwrap();
+        let state_s = crate::cut::frame_state(&cast, 500).unwrap();
+        let state_e = crate::cut::frame_state(&cast, 1000).unwrap();
+        let events =
+            crate::cut::compute_gap_delete_events(&cast, 500, 1000, &state_s, &state_e);
+        let edited = Cast {
+            events,
+            ..cast.clone()
+        };
+        let options = super::super::build_render_options(
+            None,
+            &edited.header,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let out = dir.join("edited.gif");
+        let mut last_progress = (0usize, 0usize);
+        let mut progress = |done: usize, total: usize| last_progress = (done, total);
+        let result = export_video_cast(
+            &edited,
+            0,
+            1000,
+            super::super::DEFAULT_VIDEO_FPS,
+            &out,
+            options,
+            None,
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(result.frames, 15);
+        assert_eq!(result.format, VideoFormat::Gif);
+        assert_eq!(last_progress, (15, 15));
+        assert!(out.exists());
+        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+
+        let cancelled = dir.join("cancelled.gif");
+        let options = super::super::build_render_options(
+            None,
+            &edited.header,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let flag = std::cell::Cell::new(false);
+        let cancel = || {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        };
+        let err = export_video_cast(
+            &edited,
+            0,
+            1000,
+            super::super::DEFAULT_VIDEO_FPS,
+            &cancelled,
+            options,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "export cancelled");
+        assert!(!cancelled.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -613,6 +843,8 @@ mod tests {
             cols,
             rows,
             pixel_size,
+            &|| false,
+            &mut |_, _| {},
             |frame, index| {
                 emitted.push((index, frame.pixels.clone()));
                 Ok(())

@@ -8,7 +8,9 @@ use crate::search;
 use crate::timeline::{self, TimelineIndex};
 use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 const GAP_LADDER_MS: [i64; 6] = [10, 100, 1000, 60_000, 3_600_000, 86_400_000];
@@ -84,6 +86,20 @@ struct ParkedTab {
     state: TabState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportKind {
+    Video,
+    Frame,
+}
+
+struct ExportTask {
+    handle: Option<JoinHandle<Result<(), String>>>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<(usize, usize)>>,
+    kind: ExportKind,
+    output: PathBuf,
+}
+
 pub struct App {
     pub mode: Mode,
     pub command: Prompt,
@@ -124,6 +140,10 @@ pub struct App {
     tabs: Vec<Option<ParkedTab>>,
     tab_at: usize,
     redraw_requested: bool,
+    command_from_visual: bool,
+    pub read_only: bool,
+    export_task: Option<ExportTask>,
+    export_pending_exit: bool,
     pub exit: bool,
 }
 
@@ -166,6 +186,10 @@ impl App {
             tabs: vec![None],
             tab_at: 0,
             redraw_requested: false,
+            command_from_visual: false,
+            read_only: false,
+            export_task: None,
+            export_pending_exit: false,
             exit: false,
         }
     }
@@ -184,6 +208,243 @@ impl App {
         let redraw = self.redraw_requested;
         self.redraw_requested = false;
         redraw
+    }
+
+    pub fn bottom_status(&self) -> Option<String> {
+        if let Some(task) = &self.export_task {
+            return Some(match task.kind {
+                ExportKind::Frame => "exporting frame".to_string(),
+                ExportKind::Video => {
+                    let (done, total) = task
+                        .progress
+                        .lock()
+                        .map(|p| *p)
+                        .unwrap_or((0, 0));
+                    if total > 0 {
+                        let pct = ((done as u128 * 100) / total as u128).min(100);
+                        format!("exporting video {}%", pct)
+                    } else {
+                        "exporting video".to_string()
+                    }
+                }
+            });
+        }
+        self.status_message.clone()
+    }
+
+    pub fn poll_export(&mut self) {
+        let finished = self
+            .export_task
+            .as_ref()
+            .and_then(|task| task.handle.as_ref())
+            .map(|handle| handle.is_finished())
+            .unwrap_or(false);
+        if !finished {
+            return;
+        }
+        let mut task = self.export_task.take().unwrap();
+        let result = match task.handle.take().unwrap().join() {
+            Ok(result) => result,
+            Err(_) => Err("export worker panicked".to_string()),
+        };
+        let cancelled = task.cancel.load(Ordering::SeqCst);
+        self.read_only = false;
+        if cancelled
+            || result
+                .as_ref()
+                .err()
+                .map(|err| err == "export cancelled")
+                .unwrap_or(false)
+        {
+            self.status_message = Some("export cancelled".to_string());
+        } else {
+            match result {
+                Ok(()) => {
+                    self.status_message =
+                        Some(format!("exported {}", task.output.display()));
+                }
+                Err(err) => {
+                    self.message = Some(format!("export failed: {}", err));
+                }
+            }
+        }
+        if self.export_pending_exit {
+            self.export_pending_exit = false;
+            self.exit = true;
+        }
+    }
+
+    fn cancel_export(&mut self) {
+        if let Some(task) = &self.export_task {
+            task.cancel.store(true, Ordering::SeqCst);
+        } else {
+            self.status_message = Some("no export running".to_string());
+        }
+    }
+
+    fn start_export_video(
+        &mut self,
+        cast: &Cast,
+        raw_path: &str,
+        visual: Option<(i64, i64, i64)>,
+    ) {
+        if self.export_task.is_some() || self.read_only {
+            self.message = Some("export already running".to_string());
+            return;
+        }
+        let output = expand_tilde(raw_path);
+        if let Err(err) = crate::media::video::video_format(&output) {
+            self.message = Some(err);
+            return;
+        }
+        let (from, to) = match visual {
+            Some((start, end, _)) => (start, end),
+            None => (0, self.total_ms),
+        };
+        if visual.is_none() && self.total_ms <= 0 {
+            self.message = Some("empty timeline: nothing to export".to_string());
+            return;
+        }
+        if from >= to {
+            self.message = Some(
+                "invalid export range: from must be less than to".to_string(),
+            );
+            return;
+        }
+        let fps = crate::media::DEFAULT_VIDEO_FPS;
+        if let Err(err) = crate::media::video::frame_times_ms(from, to, fps) {
+            self.message = Some(err);
+            return;
+        }
+        let options = match crate::media::build_render_options(
+            None,
+            &cast.header,
+            None,
+            None,
+            None,
+        ) {
+            Ok(options) => options,
+            Err(err) => {
+                self.message = Some(err);
+                return;
+            }
+        };
+        let cast_snapshot = cast.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new((0usize, 0usize)));
+        let cancel_clone = Arc::clone(&cancel);
+        let progress_clone = Arc::clone(&progress);
+        let output_clone = output.clone();
+        let spawned = std::thread::Builder::new()
+            .name("export-video".to_string())
+            .spawn(move || {
+                let cancel_fn = || cancel_clone.load(Ordering::SeqCst);
+                let mut progress_fn = |done: usize, total: usize| {
+                    if let Ok(mut state) = progress_clone.lock() {
+                        *state = (done, total);
+                    }
+                };
+                crate::media::video::export_video_cast(
+                    &cast_snapshot,
+                    from,
+                    to,
+                    fps,
+                    &output_clone,
+                    options,
+                    None,
+                    &cancel_fn,
+                    &mut progress_fn,
+                )
+                .map(|_| ())
+            });
+        match spawned {
+            Ok(handle) => {
+                self.export_task = Some(ExportTask {
+                    handle: Some(handle),
+                    cancel,
+                    progress,
+                    kind: ExportKind::Video,
+                    output,
+                });
+                self.read_only = true;
+            }
+            Err(err) => {
+                self.message = Some(format!("export failed: {}", err));
+            }
+        }
+    }
+
+    fn start_export_frame(
+        &mut self,
+        cast: &Cast,
+        raw_path: &str,
+        visual: Option<(i64, i64, i64)>,
+    ) {
+        if self.export_task.is_some() || self.read_only {
+            self.message = Some("export already running".to_string());
+            return;
+        }
+        let output = expand_tilde(raw_path);
+        if let Err(err) = crate::media::export::screenshot_format(&output) {
+            self.message = Some(err);
+            return;
+        }
+        let at_ms = visual
+            .map(|(_, _, cursor)| cursor)
+            .unwrap_or(self.current_ms);
+        let options = match crate::media::build_render_options(
+            None,
+            &cast.header,
+            None,
+            None,
+            None,
+        ) {
+            Ok(options) => options,
+            Err(err) => {
+                self.message = Some(err);
+                return;
+            }
+        };
+        let cast_snapshot = cast.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new((0usize, 0usize)));
+        let cancel_clone = Arc::clone(&cancel);
+        let progress_clone = Arc::clone(&progress);
+        let output_clone = output.clone();
+        let spawned = std::thread::Builder::new()
+            .name("export-frame".to_string())
+            .spawn(move || {
+                let cancel_fn = || cancel_clone.load(Ordering::SeqCst);
+                let mut progress_fn = |done: usize, total: usize| {
+                    if let Ok(mut state) = progress_clone.lock() {
+                        *state = (done, total);
+                    }
+                };
+                crate::media::export::export_screenshot_cast(
+                    &cast_snapshot,
+                    at_ms,
+                    &output_clone,
+                    options,
+                    &cancel_fn,
+                    &mut progress_fn,
+                )
+                .map(|_| ())
+            });
+        match spawned {
+            Ok(handle) => {
+                self.export_task = Some(ExportTask {
+                    handle: Some(handle),
+                    cancel,
+                    progress,
+                    kind: ExportKind::Frame,
+                    output,
+                });
+                self.read_only = true;
+            }
+            Err(err) => {
+                self.message = Some(format!("export failed: {}", err));
+            }
+        }
     }
 
     pub fn bottom_title(&self, cast: &Cast) -> Option<String> {
@@ -253,6 +514,7 @@ impl App {
         self.pending_g = false;
         self.message = None;
         self.status_message = None;
+        self.command_from_visual = false;
     }
 
     pub fn add_parked_tab(&mut self, cast: Cast) {
@@ -744,10 +1006,19 @@ impl App {
         self.status_message = None;
         match code {
             KeyCodeLike::CtrlC => {
+                if self.export_task.is_some() {
+                    self.cancel_export();
+                    self.export_pending_exit = true;
+                    return Ok(Action::Continue);
+                }
                 self.exit = true;
                 return Ok(Action::Quit);
             }
             KeyCodeLike::CtrlT => {
+                if self.read_only {
+                    self.message = Some("read-only during export".to_string());
+                    return Ok(Action::Continue);
+                }
                 let scratch = Cast::scratch(PathBuf::new());
                 self.push_new_tab(cast, scratch)?;
                 return Ok(Action::Continue);
@@ -761,6 +1032,10 @@ impl App {
                 return Ok(Action::Continue);
             }
             KeyCodeLike::CtrlW => {
+                if self.read_only {
+                    self.message = Some("read-only during export".to_string());
+                    return Ok(Action::Continue);
+                }
                 if let Some(action) = self.close_tab(cast, false)? {
                     return Ok(action);
                 }
@@ -858,6 +1133,10 @@ impl App {
         now: Instant,
     ) -> Result<Action, String> {
         if count == 0 {
+            return Ok(Action::Continue);
+        }
+        if self.read_only && verb_forbidden_during_export(id) {
+            self.message = Some("read-only during export".to_string());
             return Ok(Action::Continue);
         }
         match id {
@@ -959,6 +1238,7 @@ impl App {
             VerbId::CommandPrompt => {
                 self.command.clear();
                 self.completion = None;
+                self.command_from_visual = self.mode == Mode::Visual;
                 self.mode = Mode::Command;
             }
             VerbId::GotoStart => {
@@ -1188,18 +1468,89 @@ impl App {
         match self.command.handle_key(prompt_key(code), true) {
             PromptEdit::Edited => self.refresh_completion_after_edit(),
             PromptEdit::Cancel => {
+                let was_visual = self.command_from_visual;
                 self.command.clear();
                 self.completion = None;
-                self.mode = Mode::Normal;
+                self.command_from_visual = false;
+                self.mode = if was_visual { Mode::Visual } else { Mode::Normal };
             }
             PromptEdit::Submit => {
-                let line = self.command.take().trim().to_string();
+                let raw_line = self.command.take();
+                let line = raw_line.trim().to_string();
+                let from_visual = self.command_from_visual;
+                let visual_selection = if from_visual {
+                    Some((
+                        self.visual_anchor_ms.min(self.cursor_ms),
+                        self.visual_anchor_ms.max(self.cursor_ms),
+                        self.cursor_ms,
+                    ))
+                } else {
+                    None
+                };
                 self.completion = None;
+                self.command_from_visual = false;
+                if line.is_empty() {
+                    self.mode = if from_visual { Mode::Visual } else { Mode::Normal };
+                    return Ok(Action::Continue);
+                }
                 self.mode = Mode::Normal;
                 let mut parts = line.split_whitespace();
                 let name = parts.next().unwrap_or("");
                 let args: Vec<&str> = parts.collect();
+                if self.read_only {
+                    let quit = matches!(name, "q" | "quit" | "q!");
+                    let start_export = matches!(name, "export-video" | "export-frame");
+                    let forbidden = matches!(
+                        name,
+                        "w"
+                            | "write"
+                            | "wq"
+                            | "write-quit"
+                            | "wq!"
+                            | "wqa"
+                            | "tabnew"
+                            | "e"
+                            | "tabclose"
+                            | "tabclose!"
+                    );
+                    if quit {
+                        self.message = Some("export in progress".to_string());
+                        return Ok(Action::Continue);
+                    }
+                    if start_export {
+                        self.message = Some("export already running".to_string());
+                        return Ok(Action::Continue);
+                    }
+                    if forbidden {
+                        self.message = Some("read-only during export".to_string());
+                        return Ok(Action::Continue);
+                    }
+                }
                 match name {
+                    "export-video" => {
+                        if args.len() != 1 {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            self.start_export_video(cast, args[0], visual_selection);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "export-frame" => {
+                        if args.len() != 1 {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            self.start_export_frame(cast, args[0], visual_selection);
+                        }
+                        return Ok(Action::Continue);
+                    }
+                    "export-cancel" => {
+                        if !args.is_empty() {
+                            self.message = Some("invalid arguments".to_string());
+                        } else {
+                            self.cancel_export();
+                        }
+                        return Ok(Action::Continue);
+                    }
                     "tabnew" => {
                         match args.as_slice() {
                             [] => {
@@ -1379,7 +1730,7 @@ impl App {
     }
 
     pub fn visual_range(&self) -> Option<(i64, i64, i64)> {
-        if self.mode == Mode::Visual {
+        if self.mode == Mode::Visual || self.command_from_visual {
             let start = self.visual_anchor_ms.min(self.cursor_ms);
             let end = self.visual_anchor_ms.max(self.cursor_ms);
             Some((start, end, self.cursor_ms))
@@ -1387,6 +1738,21 @@ impl App {
             None
         }
     }
+}
+
+fn verb_forbidden_during_export(id: VerbId) -> bool {
+    matches!(
+        id,
+        VerbId::DeleteSelection
+            | VerbId::CutSelection
+            | VerbId::PasteInsert
+            | VerbId::PasteOverwrite
+            | VerbId::Undo
+            | VerbId::Redo
+            | VerbId::Write
+            | VerbId::Quit
+            | VerbId::WriteQuit
+    )
 }
 
 fn tab_name(cast: &Cast) -> String {
@@ -1621,6 +1987,17 @@ mod tests {
         app.handle_key(cast, like, Instant::now()).unwrap()
     }
 
+    fn wait_export(app: &mut App) {
+        for _ in 0..1000 {
+            app.poll_export();
+            if app.export_task.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("export task did not finish in time");
+    }
+
     #[test]
     fn colon_q_enter_quits() {
         let mut cast = sample_cast();
@@ -1759,11 +2136,15 @@ mod tests {
         assert_eq!(app.cursor_ms, 0);
         assert_eq!(app.visual_range(), Some((0, 1000, 0)));
 
-        // visual 下空格与 : 被忽略
+        // visual 下空格被忽略; : 打开命令,Esc 回到原 Visual 选区
         press(&mut app, &mut cast, KeyCodeLike::Char(' '));
         assert!(!app.playing);
         press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.visual_range(), Some((0, 1000, 0)));
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
         assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.visual_range(), Some((0, 1000, 0)));
 
         press(&mut app, &mut cast, KeyCodeLike::Esc);
         assert_eq!(app.mode, Mode::Normal);
@@ -3201,7 +3582,6 @@ mod tests {
             KeyCodeLike::Char('N'),
             KeyCodeLike::Char('u'),
             KeyCodeLike::CtrlR,
-            KeyCodeLike::Char(':'),
             KeyCodeLike::Char(' '),
         ] {
             press(&mut app, &mut cast, KeyCodeLike::Char('5'));
@@ -3958,6 +4338,292 @@ mod tests {
         );
         press(&mut app, &mut cast, KeyCodeLike::CtrlR);
         assert!(app.timeline_index.is_none());
+    }
+
+    #[test]
+    fn visual_command_prompt_cancel_empty_and_execute() {
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        let range = app.visual_range();
+        assert_eq!(range, Some((1000, 2000, 2000)));
+
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.visual_range(), range);
+        press(&mut app, &mut cast, KeyCodeLike::Tab);
+        assert!(app.completion.is_some());
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.visual_range(), range);
+        assert!(app.completion.is_none());
+
+        // 空输入 Enter 同 Esc,回到原 Visual
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.visual_range(), range);
+
+        // 非空命令执行后退出 Normal
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, "frame-prev");
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.visual_range(), None);
+    }
+
+    #[test]
+    fn export_command_validation_and_visual_ranges() {
+        let dir = temp_path("export_validate");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cast = Cast::scratch(PathBuf::new());
+        let mut app = App::new(&cast);
+        let gif = dir.join("empty.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", gif.display()),
+        );
+        assert!(app.message.as_deref().unwrap_or("").contains("empty timeline"));
+        assert!(!app.read_only);
+        assert!(app.export_task.is_none());
+        assert!(!gif.exists());
+
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        let bad = dir.join("bad.mkv");
+        run_command(&mut app, &mut cast, &format!("export-video {}", bad.display()));
+        assert!(app.message.as_deref().unwrap_or("").contains("unsupported"));
+        assert!(!app.read_only);
+        assert!(!bad.exists());
+
+        let bad_frame = dir.join("bad.txt");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame {}", bad_frame.display()),
+        );
+        assert!(app.message.as_deref().unwrap_or("").contains("unsupported"));
+        assert!(!app.read_only);
+        assert!(!bad_frame.exists());
+
+        // Visual 空选区拒绝 video
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, &format!("export-video {}", gif.display()));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(app.message.as_deref().unwrap_or("").contains("range"));
+        assert!(!app.read_only);
+        assert!(app.export_task.is_none());
+        assert!(!gif.exists());
+
+        // Visual 非空选区启动 GIF 导出
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        type_chars(&mut app, &mut cast, &format!("export-video {}", gif.display()));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(app.read_only);
+        assert!(app.export_task.is_some());
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert!(app.status_message.as_deref().unwrap_or("").contains("exported"));
+        assert!(gif.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_read_only_allows_navigation_and_blocks_edits() {
+        let dir = temp_path("export_ro");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        let mut app = App::new(&cast);
+        app.add_parked_tab(long_cast(3_600_000));
+
+        // 先 yank 一个片段供 p/P 拒绝测试
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        assert!(app.register.is_some());
+
+        let out = dir.join("long.gif");
+        run_command(&mut app, &mut cast, &format!("export-video {}", out.display()));
+        assert!(app.read_only);
+        assert!(app.export_task.is_some());
+        assert!(app
+            .bottom_status()
+            .as_deref()
+            .unwrap_or("")
+            .contains("exporting video"));
+        let events_before = cast.events.clone();
+        let gaps_before = app.gaps.clone();
+        let undo_before = app.undo_stack.len();
+        let tabs_before = app.tab_count();
+        let dirty_before = app.dirty;
+
+        for key in [
+            KeyCodeLike::Char('p'),
+            KeyCodeLike::Char('P'),
+            KeyCodeLike::Char('u'),
+            KeyCodeLike::CtrlR,
+        ] {
+            press(&mut app, &mut cast, key);
+            assert_eq!(app.message.as_deref(), Some("read-only during export"));
+            assert_eq!(cast.events, events_before);
+            assert_eq!(app.gaps, gaps_before);
+            assert_eq!(app.undo_stack.len(), undo_before);
+            assert_eq!(app.tab_count(), tabs_before);
+            assert_eq!(app.dirty, dirty_before);
+            assert!(app.read_only);
+        }
+
+        // Visual 下 d/D 被拒且状态不变;允许移动与 y
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        assert_eq!(app.mode, Mode::Visual);
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.message.as_deref(), Some("read-only during export"));
+        assert_eq!(app.mode, Mode::Visual);
+        press(&mut app, &mut cast, KeyCodeLike::Char('D'));
+        assert_eq!(app.message.as_deref(), Some("read-only during export"));
+        assert_eq!(cast.events, events_before);
+        assert_eq!(app.gaps, gaps_before);
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.mode, Mode::Visual);
+        press(&mut app, &mut cast, KeyCodeLike::Char('y'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.read_only);
+
+        // 允许 seek/播放/切换 tab;tab 2 也保持只读
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert!(app.playing);
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert!(!app.playing);
+        run_command(&mut app, &mut cast, "tab 2");
+        assert_eq!(app.tab_index(), 1);
+        assert!(app.read_only);
+        let tab2_events = cast.events.clone();
+        press(&mut app, &mut cast, KeyCodeLike::Char('p'));
+        assert_eq!(app.message.as_deref(), Some("read-only during export"));
+        assert_eq!(cast.events, tab2_events);
+        run_command(&mut app, &mut cast, "tab 1");
+        assert_eq!(app.tab_index(), 0);
+        assert!(app.read_only);
+
+        let png = dir.join("blocked.png");
+        for (cmd, needle) in [
+            ("w".to_string(), "read-only during export"),
+            ("q".to_string(), "export in progress"),
+            ("q!".to_string(), "export in progress"),
+            ("tabnew".to_string(), "read-only during export"),
+            (format!("e {}", dir.join("x.cast").display()), "read-only during export"),
+            ("tabclose".to_string(), "read-only during export"),
+            ("wqa".to_string(), "read-only during export"),
+            (format!("export-frame {}", png.display()), "export already running"),
+        ] {
+            run_command(&mut app, &mut cast, &cmd);
+            assert!(
+                app.message.as_deref().unwrap_or("").contains(needle),
+                "cmd {} message {:?}",
+                cmd,
+                app.message
+            );
+            assert_eq!(cast.events, events_before);
+            assert_eq!(app.gaps, gaps_before);
+            assert_eq!(app.undo_stack.len(), undo_before);
+            assert_eq!(app.tab_count(), tabs_before);
+            assert_eq!(app.dirty, dirty_before);
+            assert!(app.read_only);
+            assert!(!png.exists());
+        }
+
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert_eq!(app.status_message.as_deref(), Some("export cancelled"));
+        assert!(!out.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_frame_completion_failure_and_ctrl_c_cancel() {
+        let dir = temp_path("export_life");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = timeline_cast();
+        cast.path = dir.join("nonexistent-source.cast");
+        let mut app = App::new(&cast);
+        // 内存中留黑编辑后导出当前空白帧
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.current_ms, 500);
+        let png = dir.join("frame.png");
+        run_command(&mut app, &mut cast, &format!("export-frame {}", png.display()));
+        assert!(app.read_only);
+        assert!(app
+            .bottom_status()
+            .as_deref()
+            .unwrap_or("")
+            .contains("exporting frame"));
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert!(app.message.is_none());
+        assert!(app.status_message.as_deref().unwrap_or("").contains("exported"));
+        assert!(png.exists());
+        assert!(std::fs::metadata(&png).unwrap().len() > 0);
+
+        // 失败导出清理临时文件并解除只读
+        let missing = dir.join("missing").join("out.png");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame {}", missing.display()),
+        );
+        assert!(app.read_only);
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("export failed:"));
+        assert!(!missing.exists());
+
+        // Ctrl+C 取消正在进行的导出,join 后退出
+        let mut cast = long_cast(3_600_000);
+        let mut app = App::new(&cast);
+        let gif = dir.join("ctrl_c.gif");
+        run_command(&mut app, &mut cast, &format!("export-video {}", gif.display()));
+        assert!(app.read_only);
+        let action = press(&mut app, &mut cast, KeyCodeLike::CtrlC);
+        assert!(matches!(action, Action::Continue));
+        assert!(app.export_pending_exit);
+        assert!(app.read_only);
+        wait_export(&mut app);
+        assert!(app.exit);
+        assert!(!app.read_only);
+        assert_eq!(app.status_message.as_deref(), Some("export cancelled"));
+        assert!(!gif.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

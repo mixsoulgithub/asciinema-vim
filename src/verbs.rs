@@ -281,7 +281,7 @@ pub const VERBS: &[VerbSpec] = &[
         name: "command-prompt",
         aliases: &[],
         normal_keys: &[Key::Char(':')],
-        visual_keys: &[],
+        visual_keys: &[Key::Char(':')],
         count_mode: CountMode::Ignore,
         colon_enabled: false,
         usage: "command-prompt",

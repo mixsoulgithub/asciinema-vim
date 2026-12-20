@@ -31,13 +31,63 @@ fn format_name(format: EncodeFormat) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+pub struct ScreenshotOutput {
+    pub width: u32,
+    pub height: u32,
+    pub at_ms: i64,
+    pub duration_ms: i64,
+}
+
+// 内存 Cast 单帧导出核心,不读写磁盘 timeline cache
+pub fn export_screenshot_cast<C, P>(
+    cast: &Cast,
+    at_ms: i64,
+    output: &Path,
+    options: vt_render::RenderOptions,
+    cancel: &C,
+    progress: &mut P,
+) -> Result<ScreenshotOutput, String>
+where
+    C: Fn() -> bool,
+    P: FnMut(usize, usize),
+{
+    if cancel() {
+        return Err("export cancelled".to_string());
+    }
+    let format = screenshot_format(output)?;
+    let total_ms = cast.total_ms().max(0);
+    let at_ms = at_ms.max(0).min(total_ms);
+    let mut renderer = vt_render::Renderer::new(options)?;
+    let index = crate::timeline::TimelineIndex::build(&cast.events, &cast.header)?;
+    let mut replay = Replay::new(cast);
+    replay
+        .seek_with_index(&cast.events, &cast.header, at_ms, Some(&index))
+        .map_err(|e| format!("replay error: {}", e))?;
+    if cancel() {
+        return Err("export cancelled".to_string());
+    }
+    let screen = VtScreen::new(&replay.vt);
+    let frame = renderer.render(&screen)?;
+    let bytes = vt_render::encode::encode(&frame, format, None)?;
+    if cancel() {
+        return Err("export cancelled".to_string());
+    }
+    atomic_write_bytes(output, &bytes)?;
+    progress(1, 1);
+    Ok(ScreenshotOutput {
+        width: frame.width,
+        height: frame.height,
+        at_ms,
+        duration_ms: total_ms,
+    })
+}
+
 pub(crate) fn run_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
     let cast = Cast::load(&args.cast)?;
     if let Some(recovery) = &cast.recovered {
         eprintln!("{}", recovery.message());
     }
-    let total_ms = cast.total_ms().max(0);
-    let at_ms = args.at_ms.unwrap_or(0).max(0).min(total_ms);
     let format = screenshot_format(&args.output)?;
     let options = super::build_render_options(
         args.theme.as_deref(),
@@ -46,27 +96,24 @@ pub(crate) fn run_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
         args.font_families.as_deref(),
         args.line_height,
     )?;
-    let mut renderer = vt_render::Renderer::new(options)?;
-    let cache_dir = crate::timeline::default_cache_dir();
-    let index = crate::timeline::load_or_build(&cast, cache_dir.as_deref(), true)?;
-    let mut replay = Replay::new(&cast);
-    replay
-        .seek_with_index(&cast.events, &cast.header, at_ms, Some(&index))
-        .map_err(|e| format!("replay error: {}", e))?;
-    let screen = VtScreen::new(&replay.vt);
-    let frame = renderer.render(&screen)?;
-    let bytes = vt_render::encode::encode(&frame, format, None)?;
-    atomic_write_bytes(&args.output, &bytes)?;
+    let output = export_screenshot_cast(
+        &cast,
+        args.at_ms.unwrap_or(0),
+        &args.output,
+        options,
+        &|| false,
+        &mut |_, _| {},
+    )?;
 
     let format_label = format_name(format);
     if args.json {
         let summary = json!({
             "output": args.output.display().to_string(),
             "format": format_label,
-            "width": frame.width,
-            "height": frame.height,
-            "at_ms": at_ms,
-            "duration_ms": total_ms,
+            "width": output.width,
+            "height": output.height,
+            "at_ms": output.at_ms,
+            "duration_ms": output.duration_ms,
         });
         print_json(&summary)?;
     } else {
@@ -74,8 +121,8 @@ pub(crate) fn run_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
             "wrote {} ({}, {}x{})",
             args.output.display(),
             format_label,
-            frame.width,
-            frame.height
+            output.width,
+            output.height
         );
     }
     Ok(())
@@ -176,6 +223,96 @@ mod tests {
         assert_eq!(screenshot_format(Path::new("a.webp")).unwrap(), EncodeFormat::Webp);
         assert!(screenshot_format(Path::new("a.gif")).is_err());
         assert!(screenshot_format(Path::new("a")).is_err());
+    }
+
+    #[test]
+    fn screenshot_core_exports_in_memory_edits_and_cancel() {
+        let dir = temp_dir("mem_gap");
+        let text = "{\"version\":3,\"term\":{\"cols\":4,\"rows\":2}}\n[0, \"o\", \"A\"]\n[0.5, \"o\", \"B\"]\n[1.0, \"o\", \"C\"]\n";
+        let cast = Cast::parse(Path::new("/nonexistent/source.cast"), text).unwrap();
+        let state_s = crate::cut::frame_state(&cast, 500).unwrap();
+        let state_e = crate::cut::frame_state(&cast, 1000).unwrap();
+        let events =
+            crate::cut::compute_gap_delete_events(&cast, 500, 1000, &state_s, &state_e);
+        let edited = Cast {
+            events,
+            ..cast.clone()
+        };
+        let mut progress = |_, _| {};
+
+        let gap_png = dir.join("gap.png");
+        let options = super::super::build_render_options(
+            None,
+            &edited.header,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let output = export_screenshot_cast(
+            &edited,
+            700,
+            &gap_png,
+            options,
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(output.at_ms, 700);
+        assert_eq!(output.duration_ms, 1500);
+
+        let restored_png = dir.join("restored.png");
+        let options = super::super::build_render_options(
+            None,
+            &edited.header,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        export_screenshot_cast(
+            &edited,
+            1500,
+            &restored_png,
+            options,
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
+        assert!(gap_png.exists());
+        assert!(restored_png.exists());
+        assert_ne!(
+            fs::read(&gap_png).unwrap(),
+            fs::read(&restored_png).unwrap()
+        );
+
+        let cancelled_png = dir.join("cancelled.png");
+        let options = super::super::build_render_options(
+            None,
+            &edited.header,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = export_screenshot_cast(
+            &edited,
+            700,
+            &cancelled_png,
+            options,
+            &|| true,
+            &mut progress,
+        )
+        .unwrap_err();
+        assert_eq!(err, "export cancelled");
+        assert!(!cancelled_png.exists());
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

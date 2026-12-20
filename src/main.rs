@@ -145,6 +145,10 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("render error: {}", e))?;
 
     loop {
+        app.poll_export();
+        if app.exit {
+            break;
+        }
         let now = Instant::now();
         app.tick(&cast, now)
             .map_err(|e| format!("replay error: {}", e))?;
@@ -166,6 +170,10 @@ fn run() -> Result<(), String> {
                     }
                     if app.take_redraw_requested() {
                         renderer.invalidate();
+                    }
+                    app.poll_export();
+                    if app.exit {
+                        break;
                     }
                 }
                 Event::Resize(_, _) => {}
@@ -207,7 +215,8 @@ fn draw<W: Write>(
     let search_info = app.search_indicator();
     let visual = app.visual_range();
     let message = app.message.as_deref();
-    let status = app.status_message.as_deref();
+    let status_owned = app.bottom_status();
+    let status = status_owned.as_deref();
     let canvas_rows = if host_rows >= 3 {
         host_rows - 2
     } else {

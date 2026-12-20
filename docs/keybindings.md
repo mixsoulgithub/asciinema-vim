@@ -30,7 +30,7 @@ Normal and Visual keys share one verb registry:
 | `goto-end` | `G` | `G` | Ignore count |
 | `goto-percent` | `%` | `%` | Jump to `count%` of total duration (clamped to 100%) |
 
-Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `:`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. Tab keys `Ctrl+t`, `Ctrl+n`, `Ctrl+p`, and `Ctrl+w` are global and work from any mode. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
+Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. In Visual mode `:` opens the command prompt while preserving the anchor/cursor selection; `Esc` or empty `Enter` returns to the original Visual state, and executing a nonempty command exits to Normal. Tab keys `Ctrl+t`, `Ctrl+n`, `Ctrl+p`, and `Ctrl+w` are global and work from any mode. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
 In Visual mode, `d` deletes `(start, end]` while preserving the total timeline duration: the deleted range shows a blank default terminal screen, and frames at and after `end` match the original timeline. `D` performs the legacy compressed cut, removing the range and shifting later events earlier. Both exit Visual mode and set `current_ms` to `start`; counts are ignored.
 
@@ -88,6 +88,9 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | `tabs` | |
 | `tabclose[!]` | |
 | `e <path>` | |
+| `export-video <path>` | |
+| `export-frame <path>` | |
+| `export-cancel` | |
 | `set [option [value]]` | |
 
 Unknown commands show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
@@ -100,9 +103,9 @@ Unknown commands show `E: unknown command`; malformed or extra arguments show `E
 | `Ctrl+n` | Next tab (cycles) |
 | `Ctrl+p` | Previous tab (cycles) |
 | `Ctrl+w` | Close current tab (refuses when dirty unless `:tabclose!`) |
-| `Ctrl+C` | Restore the terminal and quit immediately from any mode, discarding changes |
+| `Ctrl+C` | Cancel an active export and quit after cleanup/join; otherwise restore the terminal and quit immediately, discarding changes |
 
-Tab switching always returns to Normal mode, clears prompts/completion/counts/messages, pauses playback, and forces a full redraw. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
+Tab switching always returns to Normal mode, clears prompts/completion/counts/messages, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation, playback, Visual movement, search, yank, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands are refused with `E: read-only during export` (quit commands report `E: export in progress`). See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
 
 ## Gap ladder
 

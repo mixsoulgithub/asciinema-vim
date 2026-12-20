@@ -1,5 +1,8 @@
 # Media export
 
+In addition to the CLI `screenshot` and `video` subcommands, the editor supports `:export-frame <path>` and `:export-video <path>` commands. They render directly from the active tab's in-memory `Cast` (including unsaved gap deletions and pasted segments) and use `:w`-independent atomic output via a same-directory temporary file and rename. Export runs in a background worker while the workspace enters read-only mode; `:export-cancel` requests cooperative cancellation. The CLI subcommands and editor commands share the same rendering/encoding core; the editor always builds an in-memory timeline index without touching disk timeline caches, and uses default render options (header theme/fonts/default 15 fps).
+
+
 `asciinema-vim` can render asciicast v3 recordings to images and videos without the interactive TUI. Rendering uses the native `crates/vt-render` crate (`fontdb`, `swash`, `tiny-skia`); screenshots and GIFs are produced entirely in Rust. Only MP4 and WebM need ffmpeg, and ffmpeg is used solely as an encoder receiving RGBA frames over stdin; it is never used to render terminal frames.
 
 ## Commands
@@ -90,7 +93,7 @@ The app-layer adapter (`src/media/avt_adapter.rs`) maps the visible `avt::Vt` sc
 ## Canvas and resize policy
 
 - `screenshot` renders the Vt size at the target time.
-- `video` fixes the canvas to the Vt size of the frame at `from`. If a later resize makes the Vt larger, frames are cropped to the top-left of the fixed canvas; if smaller, the remaining area is filled with default blank cells. Output width and height therefore stay constant for the whole video, which ffmpeg requires. Use separate exports around a resize if the new size should be exported at full size.
+- `video` fixes the canvas to the Vt size of the frame at `from`. If a later resize makes the Vt larger, frames are cropped to the top-left of the fixed canvas; if smaller, the remaining area is filled with default blank cells. Output width and height therefore stay constant for the whole video, which ffmpeg requires. Use separate exports around a resize if the new size should be exported at full size. MP4 and WebM use `yuv420p`, which requires even width and height; when the rendered size is odd, one pixel of terminal background color is padded on the right and/or bottom and the reported output dimensions match the encoded video. GIF keeps the rendered size unchanged.
 
 ## GIF encoding
 
