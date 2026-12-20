@@ -2,6 +2,16 @@
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow semantic versioning.
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- export to veido and graph
+- add tab workspace
+- add yank and paste segments
+- add gap delete and timeline bar
+- add frame stepping and remove smart seek
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
@@ -42,6 +52,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 - save atomically back to asciicast v3 with :w, :q and :wq
 - include an 80x20 example cast and automated tests
 
+[0.5.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.5.0
 [0.4.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.2.0
