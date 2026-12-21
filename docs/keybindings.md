@@ -15,6 +15,9 @@ Normal and Visual keys share one verb registry:
 | `gap-up` | `k` | `k` | Move gap up `count` ladder steps |
 | `gap-down` | `j` | `j` | Move gap down `count` ladder steps |
 | `play-toggle` | `Space` | | Ignore count |
+| `info-toggle` | `i` | | Ignore count; toggles the frame statistics HUD |
+| `speed-up` | `]` | | Ignore count; next speed ladder step (`0.25x`/`0.5x`/`1x`/`2x`/`4x`) |
+| `speed-down` | `[` | | Ignore count; previous speed ladder step |
 | `visual-toggle` | `v` | `v` / `Esc` | Ignore count |
 | `delete-selection` | | `d` | Ignore count |
 | `cut-selection` | | `D` | Ignore count |
@@ -31,7 +34,13 @@ Normal and Visual keys share one verb registry:
 | `goto-end` | `G` | `G` | Ignore count |
 | `goto-percent` | `%` | `%` | Jump to `count%` of total duration (clamped to 100%) |
 
-Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. In Visual mode `:` opens the command prompt while preserving the anchor/cursor selection; `Esc` or empty `Enter` returns to the original Visual state, and executing a nonempty command exits to Normal. Tab keys `Ctrl+t`, `Ctrl+n`, `Ctrl+p`, and `Ctrl+w` are global and work from any mode. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
+Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, `P`, `i`, `[`, and `]`.
+
+`i` toggles the active tab's frame statistics HUD only in Normal mode; it ignores counts, has no `:` command, and is not bound in Visual or prompt modes. The HUD shows `f <k>/<count>  dt <ms>ms  changed <n>  cells <n>` on its own row between the timeline bar and the bottom bar when the host has at least 4 rows; on shorter terminals it is hidden while the tab keeps its enabled state and cache. See [usage.md](usage.md) for the frame statistics definitions and invalidation rules.
+
+`]` and `[` move through the five-step playback speed ladder `0.25x`, `0.5x`, `1x`, `2x`, `4x`, ignoring counts and doing nothing at the endpoints; a custom `:speed` value steps to the nearest strictly higher/lower ladder step. `:speed [factor]` queries or sets any positive decimal speed in `0.1..=16`.
+
+In Visual mode `:` opens the command prompt while preserving the anchor/cursor selection; `Esc` or empty `Enter` returns to the original Visual state, and executing a nonempty command exits to Normal. Tab keys `Ctrl+t`, `Ctrl+n`, `Ctrl+p`, and `Ctrl+w` are global and work from any mode. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
 In Visual mode, `d` deletes `(start, end]` while preserving the total timeline duration: the deleted range shows a blank default terminal screen, and frames at and after `end` match the original timeline. `D` performs the legacy compressed cut, removing the range and shifting later events earlier. Both exit Visual mode and set `current_ms` to `start`; counts are ignored.
 
@@ -93,10 +102,11 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | `e <path>` | |
 | `export-video <path>` | |
 | `export-frame <path>` | |
-| `export-cancel` | |
+| `:export-cancel` | |
 | `set [option [value]]` | |
+| `speed [factor]` | |
 
-Unknown commands (including interactive-only verbs such as `quick-export`, `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
+Unknown commands (including interactive-only verbs such as `quick-export`, `play-toggle`, `info-toggle`, `speed-up`, `speed-down`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
 
 ## Global
 
@@ -121,6 +131,6 @@ Tab switching always returns to Normal mode, clears prompts/completion/counts/me
 | 4 | `3600000ms` | `1h` |
 | 5 | `86400000ms` | `1d` |
 
-The default is index 2 (`1s`). Playback is always fixed at 1x; gap only controls `h`/`l` jumps. `h`/`l` move by `count * gap_ms` and clamp to `[0, total_ms]`; they do not skip idle ranges.
+The default is index 2 (`1s`). Playback speed is controlled independently by `[`/`]` and `:speed` (see above); gap only controls `h`/`l` jumps. `h`/`l` move by `count * gap_ms` and clamp to `[0, total_ms]`; they do not skip idle ranges.
 
 Frame stepping uses visible change points. Frame starts are `S = sorted(unique({0} ∪ change_times))`, where `change_times` are the timestamps whose events visibly change the screen, pen, size, or cursor. Frame `k` covers `[S[k], S[k+1])` in integer milliseconds, and the last frame covers `[S[last], total_ms]`. The current frame is the largest `k` with `S[k] <= current_ms`. `w` moves to `S[k + count]` (or `total_ms` when out of range), `b` moves to `S[max(k - count, 0)]`, and `e` moves to the end of frame `min(k + count - 1, last)`; `1e` is the current frame end. Zero-length last frames (when the last change point equals `total_ms`) end at `total_ms`.

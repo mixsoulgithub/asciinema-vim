@@ -9,6 +9,10 @@ pub enum VerbId {
     GapUp,
     GapDown,
     PlayToggle,
+    InfoToggle,
+    SpeedUp,
+    SpeedDown,
+    Speed,
     VisualToggle,
     DeleteSelection,
     CutSelection,
@@ -166,6 +170,39 @@ pub const VERBS: &[VerbSpec] = &[
         colon_enabled: false,
         usage: "play-toggle",
         summary: "Play or pause",
+    },
+    VerbSpec {
+        id: VerbId::InfoToggle,
+        name: "info-toggle",
+        aliases: &[],
+        normal_keys: &[Key::Char('i')],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "info-toggle",
+        summary: "Toggle the frame statistics HUD",
+    },
+    VerbSpec {
+        id: VerbId::SpeedUp,
+        name: "speed-up",
+        aliases: &[],
+        normal_keys: &[Key::Char(']')],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "speed-up",
+        summary: "Increase playback speed one ladder step",
+    },
+    VerbSpec {
+        id: VerbId::SpeedDown,
+        name: "speed-down",
+        aliases: &[],
+        normal_keys: &[Key::Char('[')],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "speed-down",
+        summary: "Decrease playback speed one ladder step",
     },
     VerbSpec {
         id: VerbId::VisualToggle,
@@ -376,6 +413,17 @@ pub const VERBS: &[VerbSpec] = &[
         usage: "set [option [value]]",
         summary: "Query or set a runtime option",
     },
+    VerbSpec {
+        id: VerbId::Speed,
+        name: "speed",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "speed [factor]",
+        summary: "Query or set playback speed (0.1..=16)",
+    },
 ];
 
 #[allow(dead_code)]
@@ -401,9 +449,9 @@ pub fn lookup_key(context: KeyContext, key: Key) -> Option<VerbId> {
 }
 
 pub fn lookup_colon(name: &str) -> Option<&'static VerbSpec> {
-    VERBS.iter().find(|spec| {
-        spec.colon_enabled && (spec.name == name || spec.aliases.contains(&name))
-    })
+    VERBS
+        .iter()
+        .find(|spec| spec.colon_enabled && (spec.name == name || spec.aliases.contains(&name)))
 }
 
 #[cfg(test)]
@@ -466,7 +514,10 @@ mod tests {
             lookup_key(KeyContext::Visual, Key::Char('y')),
             Some(VerbId::YankSelection)
         );
-        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('p')), Some(VerbId::PasteInsert));
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('p')),
+            Some(VerbId::PasteInsert)
+        );
         assert_eq!(
             lookup_key(KeyContext::Normal, Key::Char('P')),
             Some(VerbId::PasteOverwrite)
@@ -474,14 +525,8 @@ mod tests {
         assert_eq!(lookup_key(KeyContext::Visual, Key::Char('p')), None);
         assert_eq!(lookup_key(KeyContext::Visual, Key::Char('P')), None);
         assert_eq!(lookup_key(KeyContext::Normal, Key::Char('y')), None);
-        assert_eq!(
-            lookup_key(KeyContext::Visual, Key::Char('/')),
-            None
-        );
-        assert_eq!(
-            lookup_key(KeyContext::Visual, Key::Char('n')),
-            None
-        );
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('/')), None);
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('n')), None);
         assert_eq!(
             lookup_key(KeyContext::Visual, Key::Esc),
             Some(VerbId::VisualToggle)
@@ -532,7 +577,26 @@ mod tests {
             lookup_key(KeyContext::Normal, Key::Char('%')),
             Some(VerbId::GotoPercent)
         );
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('i')),
+            Some(VerbId::InfoToggle)
+        );
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('i')), None);
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char(']')),
+            Some(VerbId::SpeedUp)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('[')),
+            Some(VerbId::SpeedDown)
+        );
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char(']')), None);
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('[')), None);
 
+        assert_eq!(lookup_colon("speed").unwrap().id, VerbId::Speed);
+        assert!(lookup_colon("info-toggle").is_none());
+        assert!(lookup_colon("speed-up").is_none());
+        assert!(lookup_colon("speed-down").is_none());
         assert_eq!(lookup_colon("w").unwrap().id, VerbId::Write);
         assert_eq!(lookup_colon("write").unwrap().id, VerbId::Write);
         assert_eq!(lookup_colon("next").unwrap().id, VerbId::SearchNext);
@@ -554,6 +618,9 @@ mod tests {
             (VerbId::GapUp, CountMode::Steps),
             (VerbId::GapDown, CountMode::Steps),
             (VerbId::PlayToggle, CountMode::Ignore),
+            (VerbId::InfoToggle, CountMode::Ignore),
+            (VerbId::SpeedUp, CountMode::Ignore),
+            (VerbId::SpeedDown, CountMode::Ignore),
             (VerbId::VisualToggle, CountMode::Ignore),
             (VerbId::DeleteSelection, CountMode::Ignore),
             (VerbId::CutSelection, CountMode::Ignore),
@@ -573,6 +640,7 @@ mod tests {
             (VerbId::Quit, CountMode::Ignore),
             (VerbId::WriteQuit, CountMode::Ignore),
             (VerbId::Set, CountMode::Ignore),
+            (VerbId::Speed, CountMode::Ignore),
         ];
         for (id, mode) in expected {
             assert_eq!(spec(id).count_mode, mode);

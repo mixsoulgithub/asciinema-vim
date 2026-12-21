@@ -12,6 +12,7 @@ Non-interactive media export uses the same binary with a subcommand:
 asciinema-vim screenshot demo.cast --at 11.123 -o frame.png
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.mp4
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.gif
+asciinema-vim sheet demo.cast --every 1s --cols 4 -o sheet.png
 asciinema-vim doctor --json
 ```
 
@@ -39,17 +40,39 @@ A path under `$HOME` is displayed with `~`. The line is truncated from the right
 
 Times use a composite duration format with units `d`, `h`, `m`, `s` (1d = 24h, 1h = 60m, 1m = 60s, days are fixed 86400-second durations with no calendar or month/year conversion). Zero units are omitted. Seconds are shown with three decimal places when present; if the whole duration is zero it shows `0.000s`. Examples: `10ms` -> `0.010s`, `65s` -> `1m5.000s`, `1h5s` -> `1h5.000s`, `30d` -> `30d`.
 
+When playback speed is not `1x`, the bar appends a speed segment such as `0.5x` or `2x` (formatted without trailing zeros). Segment order is: base bar (`path`, gap label, times), speed segment, search segment, then count segment, all separated by four spaces. When speed is `1x` no speed segment is added and the bar is unchanged. The whole line is truncated from the right to the host width, so later segments disappear first on narrow terminals. Prompt, message, and status lines replace the base bar and do not include the speed segment.
+
 When a search has hits, the bar appends `[{index}/{total}]`, or `[-/{total}]` when the current time is not a hit time. While a numeric count prefix is pending in Normal or Visual mode, the bar appends `    [{count}]`.
 
 Command mode shows `:` and the input buffer, and the search prompt shows `/` and the input buffer. Temporary errors show `E: <message>` until the next key press.
 
 On terminals at least 3 rows tall, one extra row below the bottom bar shows a color timeline bar for the full recording duration. The default background marks kept time, a dark red cell marks each deleted gap, a blue cell marks the Visual selection, and an inverse cell marks the current time position (marker overrides selection, which overrides gap). Every gap gets at least one column; remaining columns are allocated proportionally to kept segments, with a linear fallback when there are many gaps. When the host has fewer than 3 rows, the timeline bar is hidden and the single bottom bar keeps the last row.
 
+## Frame statistics HUD
+
+Pressing `i` in Normal mode toggles the active tab's frame statistics HUD; it is unbound in Visual mode, ignored in Command/Search prompts, ignores counts, and has no `:` command. The state and cache belong to each tab independently.
+
+On terminals at least 4 rows tall while the HUD is enabled, the bottom layout uses three reserved rows plus the canvas: the bottom bar stays on the last row, the HUD occupies the row above it, the timeline bar occupies the row above the HUD, and the canvas loses one row. On terminals shorter than 4 rows the HUD is hidden but its enabled state and cache are retained and reappear when the terminal grows. The HUD line is truncated from the right to the host width and shows:
+
+```text
+f <k>/<count>  dt <ms>ms  changed <n>  cells <n>
+```
+
+`k` is the zero-based current frame index over the total frame count, based on the same visible change-point starts `S` used by `w`/`b`/`e` (`S = sorted(unique({0} union change_times))`). In Visual mode the HUD still uses the frame containing `current_ms`. `dt` is `S[k] - S[k-1]` in milliseconds; the first frame shows `dt 0ms`. `changed` is the number of cells that differ from the previous frame using the canonical cell signature (char, width, fg, bg, attrs) with wide tails skipped; the first frame shows `changed 0`. `cells` is the number of nonblank cells in the current frame, where blank means `width != 0`, character space, default fg/bg, and no attributes.
+
+The metrics are computed synchronously on the first toggle for that tab and then looked up on seek/step/playback. Delete, cut, paste, undo, and redo invalidate the cache; it is recomputed on the next toggle or on the next rendered frame while the HUD remains enabled. Resizing does not invalidate the metrics.
+
 ## Playback
 
 The player starts stopped at `0.000s`; press `Space` to start. Reaching the end pauses at the total duration; pressing `Space` again restarts from zero.
 
-Playback always runs at fixed 1x speed along the original recording timeline. The gap only controls the `h`/`l` jump step.
+Playback advances along the original recording timeline in source milliseconds at the configured speed. The gap only controls the `h`/`l` jump step.
+
+The playback speed has five Normal-mode ladder steps: `0.25x`, `0.5x`, `1x` (default), `2x`, and `4x`. `]` (`speed-up`) moves one step up and `[` (`speed-down`) moves one step down; both ignore counts and are no-ops at the ladder endpoints. While a custom speed from `:speed` is not exactly on the ladder, `]`/`[` moves to the nearest strictly higher/lower ladder step, if any. Speed is a process-wide runtime setting (not stored per tab) and never changes events, timestamps, or the undo stack.
+
+`:speed` without arguments queries the current speed and shows `1x`, `0.5x`, etc. as a temporary status message. `:speed <factor>` sets a positive decimal factor in the inclusive range `0.1..=16` (for example `:speed 0.5` or `:speed 2`) and shows the new value; non-decimal, out-of-range, or extra arguments report `E: invalid arguments`.
+
+Source-time progression uses the anchor pair `(anchor_source_ms, anchor_wall)`: displayed source time is `anchor_source_ms + floor(wall_elapsed_ms * speed)`, clamped at `total_ms`. Reaching the end pauses at the total duration. Changing speed while playing re-anchors at the current displayed source time at that instant so the picture does not jump; changing speed while paused only updates the setting and leaves the position unchanged. Seek, frame stepping, entering Visual, and tab switching keep their existing pause/re-anchor rules, and changing the gap while playing does not change position, anchor, or speed. Exports (`screenshot`, `video`, `sheet`, and interactive export) always use the original 1x timeline and ignore the runtime speed.
 
 The gap is a fixed six-step ladder:
 
@@ -66,7 +89,7 @@ The gap is a fixed six-step ladder:
 
 Frame stepping uses the visible change-point index. Frame starts are `S = sorted(unique({0} ∪ change_times))`, where `change_times` are timestamps whose events visibly change the screen, pen, size, or cursor. Frame `k` covers `[S[k], S[k+1])` in integer milliseconds and the last frame covers `[S[last], total_ms]`; the current frame is the largest `k` with `S[k] <= current_ms`. `w` moves to `S[k + count]` (or `total_ms` when out of range), `b` moves to `S[max(k - count, 0)]`, and `e` moves to the end of frame `min(k + count - 1, last)`, where `1e` is the current frame end. A zero-length last frame (last change point at `total_ms`) ends at `total_ms`.
 
-Seeking while playing re-anchors at the new position and continues at 1x; changing the gap while playing does not change the current position, playback anchor, or speed. Counts, Visual mode endpoint movement, frame stepping, and `:seek-forward` / `:seek-back` / `:frame-next` / `:frame-prev` / `:frame-end` all use the same seek action.
+Seeking while playing re-anchors at the new position and continues at the current speed; changing the gap while playing does not change the current position, playback anchor, or speed. Counts, Visual mode endpoint movement, frame stepping, and `:seek-forward` / `:seek-back` / `:frame-next` / `:frame-prev` / `:frame-end` all use the same seek action.
 
 `G` seeks to the end of the recording, `gg` seeks to `0`, and `[count]%` seeks to `count` percent of `total_ms` (clamped to 0..100%). Without a count, `%` uses the default count 1. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
@@ -87,6 +110,7 @@ Count meanings:
 - `seek-forward` / `seek-back`: distance is `count * gap_ms` (e.g. `5l` with a `1s` gap moves 5s; `5l` with a `1m` gap moves 5m), clamped to `[0, total_ms]`.
 - `frame-next` / `frame-prev` / `frame-end`: move `count` frames forward, backward, or to the end of a frame; results clamp at the first and last frames as described above.
 - `gap-up` / `gap-down`: move `count` steps up or down the gap ladder, clamped to indices 0..5.
+- `info-toggle`, `speed-up`, and `speed-down`: ignore count and execute once.
 - `search-next` / `search-prev`: move `count` cached search hits. If fewer than `count` hits remain, the time and frame do not move and `E: pattern not found` is shown.
 - `undo` / `redo`: repeat up to `count` times, stopping when the stack is empty.
 - Other verbs ignore count and execute once.
@@ -122,7 +146,7 @@ The editor can export the current tab's in-memory timeline (including unsaved de
 
 ## Tabs and dirty state
 
-Multiple cast documents can be open as tabs in one process. Each tab owns its cast events/path, timeline position, gaps, undo/redo history, search pattern/hit cache, timeline index/cache flag, Visual endpoints, gap ladder index, and dirty flag. The unnamed yank register and configuration (`:set`) are shared across all tabs. Switching tabs saves the current position, resets mode to Normal, clears command/search prompts and completion/count/message state, pauses playback, rebuilds replay at the tab's time, and forces the renderer to redraw from scratch. When more than one tab is open the bottom bar starts with `[i/N] name` and appends `*` when the active tab is dirty; `name` is the file name or `scratch`.
+Multiple cast documents can be open as tabs in one process. Each tab owns its cast events/path, timeline position, gaps, undo/redo history, search pattern/hit cache, timeline index/cache flag, HUD enabled flag and frame-statistics cache, Visual endpoints, gap ladder index, and dirty flag. The unnamed yank register, configuration (`:set`), and playback speed are shared across all tabs. Switching tabs saves the current position, resets mode to Normal, clears command/search prompts and completion/count/message state, pauses playback, rebuilds replay at the tab's time, and forces the renderer to redraw from scratch. When more than one tab is open the bottom bar starts with `[i/N] name` and appends `*` when the active tab is dirty; `name` is the file name or `scratch`.
 
 - `Ctrl-t` / `:tabnew` creates a new scratch tab (80x24, empty timeline, no path, shown as `scratch`), useful for pasting combinations.
 - `:tabnew <path>` / `:e <path>` switches to an already-open path (canonical normalized comparison), loads an existing file into a new tab, or creates a new scratch tab bound to that path when the file does not exist; the parent directory must exist.
@@ -174,10 +198,11 @@ Press `:` from normal mode. The command line accepts ASCII visible characters on
 | `:export-frame <path>` | | Export current frame to an image |
 | `:export-cancel` | | Cancel the active background export |
 | `:set [option [value]]` | | Query or set a runtime option |
+| `:speed [factor]` | | Query or set playback speed (`0.1..=16`) |
 
-Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`, `:w /tmp/out.cast` saves the current tab under a new path, and `:tabnew /tmp/scratch.cast` opens a new bound scratch tab. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
+Examples: `:seek-forward 5` equals `5l`, `:gap-down 2` equals `2j`, `:frame-next 2` equals `2w`, `:next 3` equals `3n`, `:undo 2` equals `2u`, `:speed 0.5` sets 0.5x playback, `:w /tmp/out.cast` saves the current tab under a new path, and `:tabnew /tmp/scratch.cast` opens a new bound scratch tab. `:set` queries or updates options from the option registry documented in [config.md](config.md); the option registry is currently empty, so setting or querying any option reports `E: unknown option`. Successful `:set` queries and updates show a temporary non-error message in the bottom bar until the next key press; they do not change events, current time, or the undo stack, and never write back to the config file.
 
-Unknown commands (including interactive-only verbs such as `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
+Unknown commands (including interactive-only verbs such as `play-toggle`, `info-toggle`, `speed-up`, `speed-down`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`. Invalid counts, extra arguments, or arguments to commands that take none show `E: invalid arguments`. Save failures and invalid `:set` arguments show `E: <message>` and keep the editor open.
 
 Config file discovery and CLI options are documented in [config.md](config.md).
 

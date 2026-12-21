@@ -20,7 +20,8 @@ The verb registry in `src/verbs.rs` is the single source for command-line comple
 | `write` | `w` | `write` | Save the current timeline | |
 | `quit` | `q` | `quit` | Quit without saving | |
 | `write-quit` | `wq` | `write-quit` | Save and quit | |
-| `set` | | `set [option [value]]` | Query or set a runtime option | |
+| `set` | | `set [option [value]]` | Query or set a runtime option |
+| `speed` | | `speed [factor]` | Query or set playback speed (0.1..=16) |
 
 ## Interactive verbs
 
@@ -29,6 +30,9 @@ These verbs have Normal/Visual key bindings but are not accepted as `:` commands
 | Name | Keys (Normal / Visual) | Summary |
 | --- | --- | --- |
 | `play-toggle` | `Space` / | Play or pause |
+| `info-toggle` | `i` / | Toggle the frame statistics HUD |
+| `speed-up` | `]` / | Increase playback speed one ladder step |
+| `speed-down` | `[` / | Decrease playback speed one ladder step |
 | `visual-toggle` | `v` / `v`, `Esc` | Enter or leave visual mode |
 | `delete-selection` | / `d` | Delete the selected time range leaving a blank gap |
 | `cut-selection` | / `D` | Cut and compress the selected time range |
@@ -53,3 +57,5 @@ Each completion candidate carries:
 - `summary`: short description shown in candidate rows and the hint popup detail line.
 
 `set` completion uses the option registry: the second token lists option names, boolean options list canonical `on`/`off` values, and duration options show a duration syntax/current-value hint.
+
+`speed` is a colon-enabled verb: completion lists it under the `se`/`speed` prefix and the hint popup shows `speed [factor]  Query or set playback speed (0.1..=16)`; after `speed ` there are no fixed argument candidates, but the usage/summary hint remains. `info-toggle`, `speed-up`, and `speed-down` are interactive-only and report `E: unknown command` as colon commands.

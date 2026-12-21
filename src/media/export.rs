@@ -23,7 +23,7 @@ pub fn screenshot_format(path: &Path) -> Result<EncodeFormat, String> {
     })
 }
 
-fn format_name(format: EncodeFormat) -> &'static str {
+pub(crate) fn format_name(format: EncodeFormat) -> &'static str {
     match format {
         EncodeFormat::Png => "png",
         EncodeFormat::Jpeg => "jpg",
@@ -172,11 +172,7 @@ pub(crate) fn cleanup_temp(path: &Path) {
 pub(crate) fn rename_temp(tmp: &Path, target: &Path) -> Result<(), String> {
     if let Err(err) = fs::rename(tmp, target) {
         cleanup_temp(tmp);
-        return Err(format!(
-            "failed to finalize {}: {}",
-            target.display(),
-            err
-        ));
+        return Err(format!("failed to finalize {}: {}", target.display(), err));
     }
     Ok(())
 }
@@ -217,10 +213,22 @@ mod tests {
 
     #[test]
     fn extension_mapping() {
-        assert_eq!(screenshot_format(Path::new("a.png")).unwrap(), EncodeFormat::Png);
-        assert_eq!(screenshot_format(Path::new("a.JPG")).unwrap(), EncodeFormat::Jpeg);
-        assert_eq!(screenshot_format(Path::new("a.jpeg")).unwrap(), EncodeFormat::Jpeg);
-        assert_eq!(screenshot_format(Path::new("a.webp")).unwrap(), EncodeFormat::Webp);
+        assert_eq!(
+            screenshot_format(Path::new("a.png")).unwrap(),
+            EncodeFormat::Png
+        );
+        assert_eq!(
+            screenshot_format(Path::new("a.JPG")).unwrap(),
+            EncodeFormat::Jpeg
+        );
+        assert_eq!(
+            screenshot_format(Path::new("a.jpeg")).unwrap(),
+            EncodeFormat::Jpeg
+        );
+        assert_eq!(
+            screenshot_format(Path::new("a.webp")).unwrap(),
+            EncodeFormat::Webp
+        );
         assert!(screenshot_format(Path::new("a.gif")).is_err());
         assert!(screenshot_format(Path::new("a")).is_err());
     }
@@ -232,8 +240,7 @@ mod tests {
         let cast = Cast::parse(Path::new("/nonexistent/source.cast"), text).unwrap();
         let state_s = crate::cut::frame_state(&cast, 500).unwrap();
         let state_e = crate::cut::frame_state(&cast, 1000).unwrap();
-        let events =
-            crate::cut::compute_gap_delete_events(&cast, 500, 1000, &state_s, &state_e);
+        let events = crate::cut::compute_gap_delete_events(&cast, 500, 1000, &state_s, &state_e);
         let edited = Cast {
             events,
             ..cast.clone()
@@ -241,35 +248,17 @@ mod tests {
         let mut progress = |_, _| {};
 
         let gap_png = dir.join("gap.png");
-        let options = super::super::build_render_options(
-            None,
-            &edited.header,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let output = export_screenshot_cast(
-            &edited,
-            700,
-            &gap_png,
-            options,
-            &|| false,
-            &mut progress,
-        )
-        .unwrap();
+        let options =
+            super::super::build_render_options(None, &edited.header, None, None, None).unwrap();
+        let output =
+            export_screenshot_cast(&edited, 700, &gap_png, options, &|| false, &mut progress)
+                .unwrap();
         assert_eq!(output.at_ms, 700);
         assert_eq!(output.duration_ms, 1500);
 
         let restored_png = dir.join("restored.png");
-        let options = super::super::build_render_options(
-            None,
-            &edited.header,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let options =
+            super::super::build_render_options(None, &edited.header, None, None, None).unwrap();
         export_screenshot_cast(
             &edited,
             1500,
@@ -287,14 +276,8 @@ mod tests {
         );
 
         let cancelled_png = dir.join("cancelled.png");
-        let options = super::super::build_render_options(
-            None,
-            &edited.header,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let options =
+            super::super::build_render_options(None, &edited.header, None, None, None).unwrap();
         let err = export_screenshot_cast(
             &edited,
             700,

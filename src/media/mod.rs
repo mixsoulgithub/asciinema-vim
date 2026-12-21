@@ -1,5 +1,6 @@
 pub mod avt_adapter;
 pub mod export;
+pub mod sheet;
 pub mod tools;
 pub mod video;
 
@@ -57,6 +58,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "doctor" => {
             let parsed = parse_doctor_args(&args[1..])?;
             tools::run_doctor(parsed.json)
+        }
+        "sheet" => {
+            let parsed = sheet::parse_sheet_args(&args[1..])?;
+            sheet::run_sheet(&parsed)
         }
         other => Err(format!("unknown media command {:?}", other)),
     }
@@ -266,14 +271,22 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorArgs, String> {
     Ok(parsed)
 }
 
-fn next_value<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
+pub(super) fn next_value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
     *index += 1;
     args.get(*index)
         .map(String::as_str)
         .ok_or_else(|| format!("{} needs a value", flag))
 }
 
-fn set_string_once(slot: &mut Option<String>, value: &str, flag: &str) -> Result<(), String> {
+pub(super) fn set_string_once(
+    slot: &mut Option<String>,
+    value: &str,
+    flag: &str,
+) -> Result<(), String> {
     if slot.is_some() {
         return Err(format!("duplicate option {}", flag));
     }
@@ -281,11 +294,11 @@ fn set_string_once(slot: &mut Option<String>, value: &str, flag: &str) -> Result
     Ok(())
 }
 
-fn parse_time_value(flag: &str, value: &str) -> Result<i64, String> {
+pub(super) fn parse_time_value(flag: &str, value: &str) -> Result<i64, String> {
     crate::config::parse_duration_ms_nonneg(value).map_err(|e| format!("{}: {}", flag, e))
 }
 
-fn parse_positive_f32(flag: &str, value: &str) -> Result<f32, String> {
+pub(super) fn parse_positive_f32(flag: &str, value: &str) -> Result<f32, String> {
     let parsed: f32 = value
         .parse()
         .map_err(|_| format!("{} must be a number, got {:?}", flag, value))?;
@@ -295,7 +308,7 @@ fn parse_positive_f32(flag: &str, value: &str) -> Result<f32, String> {
     Ok(parsed)
 }
 
-fn parse_font_families(value: &str) -> Result<Vec<String>, String> {
+pub(super) fn parse_font_families(value: &str) -> Result<Vec<String>, String> {
     let families: Vec<String> = value
         .split(',')
         .map(str::trim)
@@ -386,24 +399,32 @@ mod tests {
         assert!(parse_screenshot_args(&args(&["a.cast", "-o", "b.bmp"]))
             .unwrap_err()
             .contains("unsupported"));
-        assert!(parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--at", "bad"]))
-            .unwrap_err()
-            .contains("--at"));
-        assert!(parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--at", "-1s"]))
-            .unwrap_err()
-            .contains("--at"));
+        assert!(
+            parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--at", "bad"]))
+                .unwrap_err()
+                .contains("--at")
+        );
+        assert!(
+            parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--at", "-1s"]))
+                .unwrap_err()
+                .contains("--at")
+        );
         assert!(parse_screenshot_args(&args(&["a.cast"]))
             .unwrap_err()
             .contains("-o"));
         assert!(parse_screenshot_args(&args(&["-o", "b.png"]))
             .unwrap_err()
             .contains("cast"));
-        assert!(parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--font-size", "0"]))
-            .unwrap_err()
-            .contains("positive"));
-        assert!(parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--bogus"]))
-            .unwrap_err()
-            .contains("unknown option"));
+        assert!(
+            parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--font-size", "0"]))
+                .unwrap_err()
+                .contains("positive")
+        );
+        assert!(
+            parse_screenshot_args(&args(&["a.cast", "-o", "b.png", "--bogus"]))
+                .unwrap_err()
+                .contains("unknown option")
+        );
     }
 
     #[test]
@@ -434,20 +455,22 @@ mod tests {
         assert_eq!(parsed.fps, DEFAULT_VIDEO_FPS);
 
         for fps in ["0", "61", "x"] {
-            let err = parse_video_args(&args(&["a.cast", "-o", "a.gif", "--fps", fps]))
-                .unwrap_err();
+            let err =
+                parse_video_args(&args(&["a.cast", "-o", "a.gif", "--fps", fps])).unwrap_err();
             assert!(err.contains("--fps"), "unexpected: {}", err);
         }
         assert!(parse_video_args(&args(&["a.cast", "-o", "a.mkv"]))
             .unwrap_err()
             .contains("unsupported"));
-        assert!(parse_video_args(&args(&["a.cast", "-o", "a.gif", "--from", "0.5s"]))
-            .is_ok());
+        assert!(parse_video_args(&args(&["a.cast", "-o", "a.gif", "--from", "0.5s"])).is_ok());
     }
 
     #[test]
     fn doctor_args_and_time_values() {
-        assert_eq!(parse_doctor_args(&args(&[])).unwrap(), DoctorArgs::default());
+        assert_eq!(
+            parse_doctor_args(&args(&[])).unwrap(),
+            DoctorArgs::default()
+        );
         assert!(parse_doctor_args(&args(&["--json"])).unwrap().json);
         assert!(parse_doctor_args(&args(&["--bad"])).is_err());
         assert_eq!(parse_time_value("--at", "0").unwrap(), 0);

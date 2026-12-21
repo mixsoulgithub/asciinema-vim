@@ -49,6 +49,7 @@ struct Layout {
     host_rows: usize,
     vt_cols: usize,
     vt_rows: usize,
+    hud_active: bool,
 }
 
 pub struct Renderer {
@@ -57,6 +58,7 @@ pub struct Renderer {
     prev_rows: usize,
     prev_layout: Option<Layout>,
     prev_bottom: Option<String>,
+    prev_hud: Option<String>,
     prev_timeline: Vec<BarCell>,
     prev_cursor: Option<(usize, usize)>,
 }
@@ -69,6 +71,7 @@ impl Renderer {
             prev_rows: 0,
             prev_layout: None,
             prev_bottom: None,
+            prev_hud: None,
             prev_timeline: Vec::new(),
             prev_cursor: None,
         }
@@ -80,11 +83,13 @@ impl Renderer {
         self.prev_rows = 0;
         self.prev_layout = None;
         self.prev_bottom = None;
+        self.prev_hud = None;
         self.prev_timeline.clear();
         self.prev_cursor = None;
     }
 
-    // 每帧调用,只输出变化的 run、底栏和光标状态
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn render<W: Write>(
         &mut self,
         out: &mut W,
@@ -106,24 +111,76 @@ impl Renderer {
         popup: Option<&[PopupLine]>,
         highlight: Option<&str>,
     ) -> std::io::Result<()> {
+        self.render_view(
+            out,
+            vt,
+            host_cols,
+            host_rows,
+            path,
+            gap_label,
+            current_ms,
+            total_ms,
+            gaps,
+            command,
+            search,
+            search_info,
+            pending_count,
+            visual,
+            message,
+            status,
+            popup,
+            highlight,
+            None,
+            None,
+        )
+    }
+
+    // 每帧调用,只输出变化的 run、底栏、HUD、时间线和光标状态
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_view<W: Write>(
+        &mut self,
+        out: &mut W,
+        vt: &Vt,
+        host_cols: usize,
+        host_rows: usize,
+        path: &Path,
+        gap_label: &str,
+        current_ms: i64,
+        total_ms: i64,
+        gaps: &[(i64, i64)],
+        command: Option<&str>,
+        search: Option<&str>,
+        search_info: Option<(Option<usize>, usize)>,
+        pending_count: u32,
+        visual: Option<(i64, i64, i64)>,
+        message: Option<&str>,
+        status: Option<&str>,
+        popup: Option<&[PopupLine]>,
+        highlight: Option<&str>,
+        speed_label: Option<&str>,
+        hud: Option<&str>,
+    ) -> std::io::Result<()> {
         let (vt_cols, vt_rows) = vt.size();
+        let hud_active = hud.is_some() && host_rows >= 4;
         let layout_changed = match &self.prev_layout {
             Some(l) => {
                 l.host_cols != host_cols
                     || l.host_rows != host_rows
                     || l.vt_cols != vt_cols
                     || l.vt_rows != vt_rows
+                    || l.hud_active != hud_active
             }
             None => true,
         };
 
         if layout_changed {
-            // 尺寸变化后清空整个宿主屏幕,避免旧内容残留
+            // 尺寸或 HUD 行显示变化后清空整个宿主屏幕,避免旧内容残留
             queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
             self.prev_grid.clear();
             self.prev_cols = 0;
             self.prev_rows = 0;
             self.prev_bottom = None;
+            self.prev_hud = None;
             self.prev_timeline.clear();
             self.prev_cursor = None;
             self.prev_layout = Some(Layout {
@@ -131,16 +188,30 @@ impl Renderer {
                 host_rows,
                 vt_cols,
                 vt_rows,
+                hud_active,
             });
         }
 
-        let (bottom_row, timeline_row, canvas_rows, area_rows) = if host_rows >= 3 {
+        let (bottom_row, hud_row, timeline_row, canvas_rows, area_rows) = if hud_active {
+            // HUD 位于时间线栏与底栏之间,底栏仍在最后一行
+            let bottom = host_rows - 1;
+            let hud_row = Some(host_rows - 2);
+            let timeline = Some(host_rows - 3);
+            let canvas = host_rows - 3;
+            (bottom, hud_row, timeline, canvas, vt_rows.min(canvas))
+        } else if host_rows >= 3 {
             let bottom = host_rows - 2;
             let canvas = host_rows - 2;
-            (bottom, Some(host_rows - 1), canvas, vt_rows.min(canvas))
+            (
+                bottom,
+                None,
+                Some(host_rows - 1),
+                canvas,
+                vt_rows.min(canvas),
+            )
         } else {
             let bottom = host_rows.saturating_sub(1);
-            (bottom, None, bottom, vt_rows.min(bottom))
+            (bottom, None, None, bottom, vt_rows.min(bottom))
         };
         let area_cols = vt_cols.min(host_cols);
         let canvas_cols = host_cols;
@@ -197,11 +268,7 @@ impl Renderer {
                     let mut chars = line.text.chars();
                     for col in 0..canvas_cols {
                         let ch = chars.next().unwrap_or(' ');
-                        new_grid[row * canvas_cols + col] = GridCell {
-                            ch,
-                            width: 1,
-                            pen,
-                        };
+                        new_grid[row * canvas_cols + col] = GridCell { ch, width: 1, pen };
                     }
                 }
                 popup_range = Some((start_row, visible));
@@ -272,18 +339,21 @@ impl Renderer {
             (None, Some(query), _, _, _) => format_prompt_line('/', query, host_cols),
             (None, None, _, Some(msg), _) => format_message_line(msg, host_cols),
             (None, None, _, None, Some(status)) => format_status_line(status, host_cols),
-            (None, None, Some((start_ms, end_ms, cursor_ms)), None, None) => format_visual_line(
-                path,
-                gap_label,
-                start_ms,
-                end_ms,
-                cursor_ms,
-                total_ms,
-                host_cols,
-                search_info,
-                pending_count,
-            ),
-            (None, None, None, None, None) => format_bottom_line(
+            (None, None, Some((start_ms, end_ms, cursor_ms)), None, None) => {
+                format_visual_line_with_speed(
+                    path,
+                    gap_label,
+                    start_ms,
+                    end_ms,
+                    cursor_ms,
+                    total_ms,
+                    host_cols,
+                    search_info,
+                    pending_count,
+                    speed_label,
+                )
+            }
+            (None, None, None, None, None) => format_bottom_line_with_speed(
                 path,
                 gap_label,
                 current_ms,
@@ -291,6 +361,7 @@ impl Renderer {
                 host_cols,
                 search_info,
                 pending_count,
+                speed_label,
             ),
         };
         if self.prev_bottom.as_deref() != Some(bottom.as_str()) || layout_changed {
@@ -299,6 +370,17 @@ impl Renderer {
                 queue!(out, Clear(ClearType::CurrentLine), Print(&bottom))?;
             }
             self.prev_bottom = Some(bottom);
+        }
+
+        if let (Some(row), Some(line)) = (hud_row, hud) {
+            let text: String = line.chars().take(host_cols).collect();
+            if self.prev_hud.as_deref() != Some(text.as_str()) || layout_changed {
+                queue!(out, MoveTo(0, row as u16), Print("\x1b[0m"))?;
+                queue!(out, Clear(ClearType::CurrentLine), Print(&text))?;
+                self.prev_hud = Some(text);
+            }
+        } else if hud_row.is_none() {
+            self.prev_hud = None;
         }
 
         if let Some(row) = timeline_row {
@@ -480,8 +562,7 @@ fn timeline_bar_cells(
         .map(|&(a, b)| (b - a).max(0))
         .fold(0i64, i64::saturating_add);
     let kept_total = total.saturating_sub(gap_total);
-    let degraded =
-        gaps.len() > width / 2 || gaps.len() >= width || kept_total == 0;
+    let degraded = gaps.len() > width / 2 || gaps.len() >= width || kept_total == 0;
     let (mut cells, spans) = if degraded {
         (degraded_bar_cells(width, total, gaps), None)
     } else {
@@ -629,12 +710,16 @@ fn map_piecewise_col(t_ms: i64, total_ms: i64, width: usize, spans: &[BarSpan]) 
             }
             let dur = (span.end_ms - span.start_ms) as i128;
             let offset = ((t - span.start_ms) as i128 * span.cols as i128 / dur) as usize;
-            return (span.col + offset).min(span.col + span.cols - 1).min(width - 1);
+            return (span.col + offset)
+                .min(span.col + span.cols - 1)
+                .min(width - 1);
         }
     }
     width - 1
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn format_bottom_line(
     path: &Path,
     gap_label: &str,
@@ -643,6 +728,29 @@ fn format_bottom_line(
     host_cols: usize,
     search_info: Option<(Option<usize>, usize)>,
     pending_count: u32,
+) -> String {
+    format_bottom_line_with_speed(
+        path,
+        gap_label,
+        current_ms,
+        total_ms,
+        host_cols,
+        search_info,
+        pending_count,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_bottom_line_with_speed(
+    path: &Path,
+    gap_label: &str,
+    current_ms: i64,
+    total_ms: i64,
+    host_cols: usize,
+    search_info: Option<(Option<usize>, usize)>,
+    pending_count: u32,
+    speed_label: Option<&str>,
 ) -> String {
     let path_text = display_path(path);
     let cur_ms = current_ms.min(total_ms).max(0);
@@ -653,9 +761,17 @@ fn format_bottom_line(
         format_duration(cur_ms),
         format_duration(total_ms.max(0))
     );
+    raw.push_str(&speed_suffix(speed_label));
     raw.push_str(&search_suffix(search_info));
     raw.push_str(&count_suffix(pending_count));
     raw.chars().take(host_cols).collect()
+}
+
+fn speed_suffix(speed_label: Option<&str>) -> String {
+    match speed_label {
+        Some(label) if !label.is_empty() => format!("    {}", label),
+        _ => String::new(),
+    }
 }
 
 fn search_suffix(search_info: Option<(Option<usize>, usize)>) -> String {
@@ -674,6 +790,8 @@ fn count_suffix(count: u32) -> String {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn format_visual_line(
     path: &Path,
     gap_label: &str,
@@ -684,6 +802,33 @@ fn format_visual_line(
     host_cols: usize,
     search_info: Option<(Option<usize>, usize)>,
     pending_count: u32,
+) -> String {
+    format_visual_line_with_speed(
+        path,
+        gap_label,
+        start_ms,
+        end_ms,
+        cursor_ms,
+        total_ms,
+        host_cols,
+        search_info,
+        pending_count,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_visual_line_with_speed(
+    path: &Path,
+    gap_label: &str,
+    start_ms: i64,
+    end_ms: i64,
+    cursor_ms: i64,
+    total_ms: i64,
+    host_cols: usize,
+    search_info: Option<(Option<usize>, usize)>,
+    pending_count: u32,
+    speed_label: Option<&str>,
 ) -> String {
     let path_text = display_path(path);
     let start = start_ms.max(0);
@@ -700,6 +845,7 @@ fn format_visual_line(
         format_duration(cur_ms),
         format_duration(total_ms.max(0))
     );
+    raw.push_str(&speed_suffix(speed_label));
     raw.push_str(&search_suffix(search_info));
     raw.push_str(&count_suffix(pending_count));
     raw.chars().take(host_cols).collect()
@@ -859,17 +1005,7 @@ mod tests {
             line,
             "x.cast    0.1s    [1.000s-2.500s] 1.500s    2.500s/5.000s"
         );
-        let line = format_visual_line(
-            Path::new("x.cast"),
-            "1s",
-            0,
-            1000,
-            1000,
-            5000,
-            80,
-            None,
-            3,
-        );
+        let line = format_visual_line(Path::new("x.cast"), "1s", 0, 1000, 1000, 5000, 80, None, 3);
         assert_eq!(
             line,
             "x.cast    1s    [0.000s-1.000s] 1.000s    1.000s/5.000s    [3]"
@@ -878,23 +1014,16 @@ mod tests {
 
     #[test]
     fn visual_line_truncates_from_right() {
-        let line = format_visual_line(
-            Path::new("x.cast"),
-            "1s",
-            0,
-            1000,
-            1000,
-            5000,
-            20,
-            None,
-            0,
-        );
+        let line = format_visual_line(Path::new("x.cast"), "1s", 0, 1000, 1000, 5000, 20, None, 0);
         assert_eq!(line.chars().count(), 20);
     }
 
     #[test]
     fn message_line_format_and_truncate() {
-        assert_eq!(format_message_line("unknown command", 80), "E: unknown command");
+        assert_eq!(
+            format_message_line("unknown command", 80),
+            "E: unknown command"
+        );
         let line = format_message_line("save failed: permission denied", 12);
         assert_eq!(line, "E: save fail");
         assert_eq!(
@@ -909,10 +1038,7 @@ mod tests {
 
     #[test]
     fn popup_overlay_renders_and_restores_underlying_frame() {
-        let mut vt = Vt::builder()
-            .size(12, 3)
-            .scrollback_limit(0)
-            .build();
+        let mut vt = Vt::builder().size(12, 3).scrollback_limit(0).build();
         vt.feed_str("AAAA\r\nBBBB\r\nCCCC");
         let dump_before = vt.dump();
         let mut renderer = Renderer::new();
@@ -1039,10 +1165,7 @@ mod tests {
 
     #[test]
     fn highlight_toggles_inverse_and_restores_after_diff() {
-        let mut vt = Vt::builder()
-            .size(10, 2)
-            .scrollback_limit(0)
-            .build();
+        let mut vt = Vt::builder().size(10, 2).scrollback_limit(0).build();
         vt.feed_str("AB\x1b[7mC\x1b[0m");
         let dump_before = vt.dump();
         let mut renderer = Renderer::new();
@@ -1162,10 +1285,7 @@ mod tests {
 
     #[test]
     fn highlight_is_covered_by_popup_pen() {
-        let mut vt = Vt::builder()
-            .size(12, 3)
-            .scrollback_limit(0)
-            .build();
+        let mut vt = Vt::builder().size(12, 3).scrollback_limit(0).build();
         vt.feed_str("AAAA\r\nBBBB\r\nCCCC");
         let dump_before = vt.dump();
         let mut renderer = Renderer::new();
@@ -1232,20 +1352,8 @@ mod tests {
         assert_eq!(cells[5], BarCell::Gap);
         assert_eq!(cells[10], BarCell::Gap);
         assert_eq!(cells[11], BarCell::Marker);
-        assert_eq!(
-            cells
-                .iter()
-                .filter(|&&c| c == BarCell::Gap)
-                .count(),
-            3
-        );
-        assert_eq!(
-            cells
-                .iter()
-                .filter(|&&c| c == BarCell::Kept)
-                .count(),
-            8
-        );
+        assert_eq!(cells.iter().filter(|&&c| c == BarCell::Gap).count(), 3);
+        assert_eq!(cells.iter().filter(|&&c| c == BarCell::Kept).count(), 8);
     }
 
     #[test]
@@ -1302,10 +1410,7 @@ mod tests {
     }
 
     fn render_args_ready() -> (Vt, Vec<u8>) {
-        let mut vt = Vt::builder()
-            .size(6, 4)
-            .scrollback_limit(0)
-            .build();
+        let mut vt = Vt::builder().size(6, 4).scrollback_limit(0).build();
         vt.feed_str("A\r\nB\r\nC\r\nD");
         (vt, Vec::new())
     }
@@ -1460,7 +1565,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(out.is_empty(), "unexpected redraw: {:?}", String::from_utf8_lossy(&out));
+        assert!(
+            out.is_empty(),
+            "unexpected redraw: {:?}",
+            String::from_utf8_lossy(&out)
+        );
 
         // 只移动 marker 时不重写未变化的 gap 颜色
         out.clear();
@@ -1493,10 +1602,7 @@ mod tests {
 
     #[test]
     fn invalidate_clears_cached_layout_for_tab_switch() {
-        let mut vt1 = Vt::builder()
-            .size(8, 2)
-            .scrollback_limit(0)
-            .build();
+        let mut vt1 = Vt::builder().size(8, 2).scrollback_limit(0).build();
         vt1.feed_str("AAAAAAAA");
         let mut renderer = Renderer::new();
         let mut out = Vec::new();
@@ -1535,10 +1641,7 @@ mod tests {
         assert!(renderer.prev_timeline.is_empty());
         assert!(renderer.prev_layout.is_none());
 
-        let mut vt2 = Vt::builder()
-            .size(4, 1)
-            .scrollback_limit(0)
-            .build();
+        let mut vt2 = Vt::builder().size(4, 1).scrollback_limit(0).build();
         vt2.feed_str("BBBB");
         out.clear();
         renderer
@@ -1632,5 +1735,126 @@ mod tests {
         let rendered = String::from_utf8_lossy(&out);
         assert!(rendered.contains('C'));
         assert!(!rendered.contains('D'));
+    }
+
+    #[test]
+    fn bottom_and_visual_lines_append_speed_before_search_and_count() {
+        assert_eq!(
+            format_bottom_line_with_speed(
+                Path::new("x.cast"),
+                "1s",
+                0,
+                5000,
+                80,
+                Some((Some(1), 3)),
+                2,
+                Some("0.5x")
+            ),
+            "x.cast    1s    0.000s/5.000s    0.5x    [2/3]    [2]"
+        );
+        // 1x 时由调用方传 None,保持原样
+        assert_eq!(
+            format_bottom_line_with_speed(Path::new("x.cast"), "1s", 0, 5000, 80, None, 0, None),
+            "x.cast    1s    0.000s/5.000s"
+        );
+        assert_eq!(
+            format_visual_line_with_speed(
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                1000,
+                5000,
+                100,
+                None,
+                0,
+                Some("2x")
+            ),
+            "x.cast    1s    [0.000s-1.000s] 1.000s    1.000s/5.000s    2x"
+        );
+        // 从右侧按宿主宽度截断
+        let narrow = format_bottom_line_with_speed(
+            Path::new("x.cast"),
+            "1s",
+            0,
+            5000,
+            20,
+            None,
+            0,
+            Some("0.5x"),
+        );
+        assert_eq!(narrow.chars().count(), 20);
+        assert_eq!(narrow, "x.cast    1s    0.00");
+    }
+
+    #[test]
+    fn hud_row_layout_hides_below_four_rows_and_shows_speed() {
+        let (vt, mut out) = render_args_ready();
+        let mut renderer = Renderer::new();
+        let hud = "f 0/2  dt 0ms  changed 0  cells 1";
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                40,
+                4,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[(400, 500)],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("0.5x"),
+                Some(hud),
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains(hud));
+        assert!(rendered.contains("0.5x"));
+        assert_eq!(renderer.prev_hud.as_deref(), Some(hud));
+        assert_eq!(renderer.prev_grid.len(), 40 * 1);
+        assert_eq!(renderer.prev_timeline.len(), 40);
+        // 第 1 行是 timeline,第 2 行 HUD,第 3 行底栏
+        assert!(rendered.contains("\u{1b}[3;1H"));
+        assert!(rendered.contains("\u{1b}[4;1H"));
+
+        // host_rows=3 隐藏 HUD 并回到原布局
+        out.clear();
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                40,
+                3,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(hud),
+            )
+            .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(!rendered.contains(hud));
+        assert_eq!(renderer.prev_hud, None);
+        assert_eq!(renderer.prev_grid.len(), 40 * 1);
     }
 }

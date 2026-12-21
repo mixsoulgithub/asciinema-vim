@@ -17,10 +17,10 @@ use app::{App, KeyCodeLike};
 use cast::Cast;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use crossterm::execute;
 use render::Renderer;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -94,7 +94,7 @@ fn run() -> Result<ExitCode, String> {
     }
     if matches!(
         raw_args.first().map(String::as_str),
-        Some("screenshot") | Some("video") | Some("doctor")
+        Some("screenshot") | Some("video") | Some("sheet") | Some("doctor")
     ) {
         media::run(&raw_args)?;
         return Ok(ExitCode::SUCCESS);
@@ -102,7 +102,7 @@ fn run() -> Result<ExitCode, String> {
     let cli = config::parse_cli(&raw_args)?;
     if cli.help {
         println!(
-            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim doctor [--json]\n       asciinema-vim inspect <cast> [--json] [--frame-gap-ms <MS>]\n       asciinema-vim dump <cast> --at <t>[,<t>...] [--json] [--format json|text|ansi] [--frame-gap-ms <MS>]\n       asciinema-vim diff <cast> --from <t1> --to <t2> [--json] [--limit <N>]\n       asciinema-vim diff <castA> <castB> --at <t> [--json] [--limit <N>]\n       asciinema-vim check <cast> [--json] [--frame-gap-ms <MS>] [--min-fps <F>] [--max-frame-gap-ms <M>] [--max-changed-cells <N>] [--max-to-blank-cells <N>] [--forbid-blank-frames]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
+            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim sheet <cast> -o <out.png|jpg|jpeg|webp> (--at <t>,... | --every <dur>) [options]\n       asciinema-vim doctor [--json]\n       asciinema-vim inspect <cast> [--json] [--frame-gap-ms <MS>]\n       asciinema-vim dump <cast> --at <t>[,<t>...] [--json] [--format json|text|ansi] [--frame-gap-ms <MS>]\n       asciinema-vim diff <cast> --from <t1> --to <t2> [--json] [--limit <N>]\n       asciinema-vim diff <castA> <castB> --at <t> [--json] [--limit <N>]\n       asciinema-vim check <cast> [--json] [--frame-gap-ms <MS>] [--min-fps <F>] [--max-frame-gap-ms <M>] [--max-changed-cells <N>] [--max-to-blank-cells <N>] [--forbid-blank-frames]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -149,8 +149,9 @@ fn run() -> Result<ExitCode, String> {
     app.replay
         .seek(&cast.events, &cast.header, 0)
         .map_err(|e| format!("replay error: {}", e))?;
-    draw(&mut renderer, &mut out, &app, &cast)
-        .map_err(|e| format!("render error: {}", e))?;
+    app.ensure_hud(&cast)
+        .map_err(|e| format!("replay error: {}", e))?;
+    draw(&mut renderer, &mut out, &app, &cast).map_err(|e| format!("render error: {}", e))?;
 
     loop {
         app.poll_export();
@@ -191,19 +192,15 @@ fn run() -> Result<ExitCode, String> {
 
         app.tick(&cast, Instant::now())
             .map_err(|e| format!("replay error: {}", e))?;
-        draw(&mut renderer, &mut out, &app, &cast)
-            .map_err(|e| format!("render error: {}", e))?;
+        app.ensure_hud(&cast)
+            .map_err(|e| format!("replay error: {}", e))?;
+        draw(&mut renderer, &mut out, &app, &cast).map_err(|e| format!("render error: {}", e))?;
     }
 
     Ok(ExitCode::SUCCESS)
 }
 
-fn draw<W: Write>(
-    renderer: &mut Renderer,
-    out: &mut W,
-    app: &App,
-    cast: &Cast,
-) -> io::Result<()> {
+fn draw<W: Write>(renderer: &mut Renderer, out: &mut W, app: &App, cast: &Cast) -> io::Result<()> {
     let title = app.bottom_title(cast);
     let path = title
         .map(PathBuf::from)
@@ -225,19 +222,23 @@ fn draw<W: Write>(
     let message = app.message.as_deref();
     let status_owned = app.bottom_status();
     let status = status_owned.as_deref();
-    let canvas_rows = if host_rows >= 3 {
+    let speed_owned = app.speed_label();
+    let hud_owned = app.hud_line();
+    let canvas_rows = if hud_owned.is_some() && host_rows >= 4 {
+        host_rows - 3
+    } else if host_rows >= 3 {
         host_rows - 2
     } else {
         host_rows.saturating_sub(1)
     };
     let popup_lines = if app.mode == app::Mode::Command {
-        app.completion.as_ref().map(|state| {
-            state.popup_lines((canvas_rows as usize).min(8))
-        })
+        app.completion
+            .as_ref()
+            .map(|state| state.popup_lines((canvas_rows as usize).min(8)))
     } else {
         None
     };
-    renderer.render(
+    renderer.render_view(
         out,
         &app.replay.vt,
         host_cols as usize,
@@ -256,6 +257,8 @@ fn draw<W: Write>(
         status,
         popup_lines.as_deref(),
         app.last_pattern.as_deref(),
+        speed_owned.as_deref(),
+        hud_owned.as_deref(),
     )?;
     out.flush()
 }

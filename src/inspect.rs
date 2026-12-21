@@ -1,4 +1,5 @@
-use crate::cast::Cast;
+use crate::cast::{Cast, Event};
+use crate::changes::ChangeTracker;
 use crate::replay::{apply_event, new_vt, Replay};
 use crate::timeline::TimelineIndex;
 use avt::{Cell, Color, Pen, Vt};
@@ -436,6 +437,83 @@ fn rate_per_second(count: usize, duration_ms: i64) -> f64 {
     } else {
         0.0
     }
+}
+
+// 交互 HUD 使用的逐帧指标,与 inspect 共用 cell 规范签名和 blank 定义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameStat {
+    pub start_ms: i64,
+    pub dt_ms: i64,
+    pub changed: usize,
+    pub cells: usize,
+}
+
+pub(crate) fn compute_frame_stats(
+    events: &[Event],
+    header: &crate::cast::Header,
+) -> Result<Vec<FrameStat>, String> {
+    let mut vt = new_vt(header.cols, header.rows);
+    let mut tracker = ChangeTracker::new(&vt);
+    let mut idx = 0usize;
+
+    // 时间戳 <= 0 的事件属于首帧
+    while idx < events.len() && events[idx].t_ms <= 0 {
+        let t_ms = events[idx].t_ms;
+        let mut changed_lines = Vec::new();
+        let mut rebuild_all = false;
+        while idx < events.len() && events[idx].t_ms == t_ms {
+            let effect = apply_event(&mut vt, &events[idx], idx)
+                .map_err(|e| format!("replay error: {}", e))?;
+            if effect.rebuild_all {
+                rebuild_all = true;
+            } else {
+                changed_lines.extend(effect.changed_lines);
+            }
+            idx += 1;
+        }
+        tracker.observe_group(&vt, &changed_lines, rebuild_all);
+    }
+
+    let mut prev_screen = capture_screen(&vt);
+    let mut frames = vec![FrameStat {
+        start_ms: 0,
+        dt_ms: 0,
+        changed: 0,
+        cells: prev_screen.nonempty_count(),
+    }];
+    let mut last_start = 0i64;
+
+    while idx < events.len() {
+        let t_ms = events[idx].t_ms;
+        let mut changed_lines = Vec::new();
+        let mut rebuild_all = false;
+        while idx < events.len() && events[idx].t_ms == t_ms {
+            let effect = apply_event(&mut vt, &events[idx], idx)
+                .map_err(|e| format!("replay error: {}", e))?;
+            if effect.rebuild_all {
+                rebuild_all = true;
+            } else {
+                changed_lines.extend(effect.changed_lines);
+            }
+            idx += 1;
+        }
+        let visible = tracker.observe_group(&vt, &changed_lines, rebuild_all);
+        if !visible {
+            continue;
+        }
+        let next_screen = capture_screen(&vt);
+        let compare = compare_grids(&prev_screen, &next_screen, |_, _, _, _| {});
+        let start_ms = t_ms.max(0);
+        frames.push(FrameStat {
+            start_ms,
+            dt_ms: (start_ms - last_start).max(0),
+            changed: compare.changed_cells,
+            cells: next_screen.nonempty_count(),
+        });
+        last_start = start_ms;
+        prev_screen = next_screen;
+    }
+    Ok(frames)
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -2150,5 +2228,35 @@ mod tests {
         assert_eq!(r.cell_changes.compared, 299);
         assert!(r.screen.max_nonempty <= cols * rows);
         assert!(r.frames.avg_fps > 0.0);
+    }
+
+    #[test]
+    fn frame_stats_match_visible_change_points_and_inspect_counts() {
+        let text = format!(
+            "{}[0, \"o\", \"AA\"]\n[0.5, \"o\", \"\\r\\nBB\"]\n[0.5, \"o\", \"\\u001b[31m\"]\n[0, \"o\", \"C\"]\n",
+            header(10, 3)
+        );
+        let cast = parse_cast(&text);
+        let stats = compute_frame_stats(&cast.events, &cast.header).unwrap();
+        assert_eq!(stats.len(), 3);
+        assert_eq!(
+            stats
+                .iter()
+                .map(|s| (s.start_ms, s.dt_ms, s.changed, s.cells))
+                .collect::<Vec<_>>(),
+            vec![(0, 0, 0, 2), (500, 500, 2, 4), (1000, 500, 1, 5)]
+        );
+
+        // 与 inspect 的相邻帧 changed 统计口径一致
+        let analysis = analyze_cast(&cast, 0, None).unwrap();
+        assert_eq!(analysis.report.frames.count as usize, stats.len());
+        assert_eq!(
+            analysis.report.cell_changes.max as usize,
+            stats.iter().skip(1).map(|s| s.changed).max().unwrap()
+        );
+        assert_eq!(
+            analysis.report.screen.final_nonempty,
+            stats.last().unwrap().cells
+        );
     }
 }

@@ -17,6 +17,12 @@ asciinema-vim video <cast> -o <out.mp4|webm|gif>
     [--theme <name>] [--font-size <px>] [--font-family <list>]
     [--line-height <n>] [--ffmpeg <path>] [--json]
 
+asciinema-vim sheet <cast> -o <out.png|jpg|jpeg|webp>
+    (--at <t>[,<t>...] | --every <dur>)
+    [--from <time>] [--to <time>] [--cols <n>] [--no-label]
+    [--theme <name>] [--font-size <px>] [--font-family <list>]
+    [--line-height <n>] [--json]
+
 asciinema-vim doctor [--json]
 ```
 
@@ -26,10 +32,12 @@ Examples:
 asciinema-vim screenshot demo.cast --at 11.123 -o frame.png
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.mp4
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.gif
+asciinema-vim sheet demo.cast --every 1s --cols 4 -o sheet.png
+asciinema-vim sheet demo.cast --at 0,1,2.5 --cols 2 --no-label -o sheet.webp
 asciinema-vim doctor --json
 ```
 
-The interactive entry point `asciinema-vim [flags] <file.cast>` is unchanged. A subcommand is recognized when the first argument is `screenshot`, `video`, or `doctor`.
+The interactive entry point `asciinema-vim [flags] <file.cast>` is unchanged. A subcommand is recognized when the first argument is `screenshot`, `video`, `sheet`, or `doctor`.
 
 ## Times and range semantics
 
@@ -41,6 +49,19 @@ Time arguments use the same decimal and composite duration parser as the rest of
 - `--fps` defaults to `15` and accepts integers `1..=60`.
 - For a range `[from, to]`, the number of frames is `N = ceil((to - from) * fps / 1000)` (at least one frame for a positive range). Frame `k` (`0 <= k < N`) is rendered at `from + floor(k * 1000 / fps)` milliseconds, so the first frame is `from`, the last sample is strictly before `to`, and events with `t_ms <= sample_time` are applied before rendering (`Frame(t)` semantics match the editor). Output duration is `N / fps`.
 - A very large export that would exceed 10,000,000 frames is rejected with an error; use `--from`/`--to` to select a shorter range.
+- `sheet --at` accepts decimal seconds (repeated and/or comma-separated) with the same parsing and clamping to `[0, total_ms]` as `dump --at`; tiles are emitted in the given order.
+- `sheet --every <dur>` accepts composite durations (`d`/`h`/`m`/`s`/`ms` and decimal seconds). `--from` defaults to `0`, `--to` defaults to the recording total, and the range must satisfy `0 <= from < to <= total_ms`. Sample times are `from + k * every` for `k = 0, 1, ...` while `t <= to`; if `to` is not on a sample point, a final frame is taken at `to`.
+- `--at` and `--every` are mutually exclusive and exactly one is required.
+- A sheet may contain at most 256 sampled frames; requesting more is an error suggesting a narrower range or a larger interval.
+
+## Contact sheet layout
+
+- `sheet` renders one tile per sampled time using the same `avt` replay and `vt-render` adapter as `screenshot`/`dump`. Each tile renders the complete screen cell grid at that time, with the cursor highlighted when visible, matching the screenshot cell styling.
+- Every tile uses the Vt size of the first sampled time in the requested order as a fixed canvas. Later resizes are cropped to the top-left when larger or padded with default blank cells when smaller, matching the video export policy.
+- `--cols <n>` defaults to `4` and must be at least `1`. Tiles are ordered left-to-right, top-to-bottom; the last row is left-aligned.
+- Adjacent tiles are separated by exactly `1` cell column horizontally and `1` cell row vertically.
+- By default each tile has one label row above it containing the sampled time formatted with the standard `format_duration` text, drawn with the same renderer, font, and theme. `--no-label` removes the label row. Labels longer than the tile width are clipped to the tile width.
+- The reported and encoded image dimensions include the renderer's outer pixel padding, cell gaps, and label rows. `width` and `height` in the JSON summary always equal the actual encoded pixel dimensions.
 
 ## Output formats and atomic writes
 
@@ -48,6 +69,7 @@ Time arguments use the same decimal and composite duration parser as the rest of
 
 - `screenshot`: `.png`, `.jpg`/`.jpeg` (JPEG quality 90), `.webp` (lossless WebP).
 - `video`: `.gif` (pure Rust), `.mp4` (H.264 via ffmpeg), `.webm` (VP9/VP8 via ffmpeg).
+- `sheet`: `.png`, `.jpg`/`.jpeg` (JPEG quality 90), `.webp` (lossless WebP); it never probes or invokes ffmpeg.
 
 Unknown extensions are errors. Every output is written to a sibling temporary file and renamed into place only after encoding succeeds. On any failure the temporary file is removed and an existing target file is left untouched. The output directory must exist; parent directories are not created automatically.
 
@@ -68,6 +90,14 @@ Video summary fields:
 ```
 
 `ffmpeg_version` is the parsed version string for MP4/WebM and `null` for GIF. Format names are canonical `png`, `jpg`, `webp`, `gif`, `mp4`, `webm` (a `.jpeg` path reports `jpg`).
+
+Sheet summary fields:
+
+```json
+{"output":"sheet.png","format":"png","width":1234,"height":800,"cols":4,"count":8,"times_ms":[0,500,1000,1500,2000,2500,3000,3500]}
+```
+
+`times_ms` lists the effective (clamped) sample times in tile order, `count` is `times_ms.len()`, and `width`/`height` match the encoded image pixels.
 
 ## Themes
 

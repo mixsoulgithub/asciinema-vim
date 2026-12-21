@@ -16,6 +16,9 @@ use std::time::Instant;
 
 const GAP_LADDER_MS: [i64; 6] = [10, 100, 1000, 60_000, 3_600_000, 86_400_000];
 const GAP_LADDER_LABELS: [&str; 6] = ["0.01s", "0.1s", "1s", "1m", "1h", "1d"];
+const SPEED_LEVELS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+const MIN_SPEED: f64 = 0.1;
+const MAX_SPEED: f64 = 16.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -58,6 +61,8 @@ struct TabState {
     timeline_index: Option<(u64, Arc<TimelineIndex>)>,
     cache_allowed: bool,
     dirty: bool,
+    hud_enabled: bool,
+    hud_stats: Option<Vec<crate::inspect::FrameStat>>,
 }
 
 impl TabState {
@@ -78,6 +83,8 @@ impl TabState {
             timeline_index: None,
             cache_allowed: true,
             dirty: false,
+            hud_enabled: false,
+            hud_stats: None,
         }
     }
 }
@@ -111,6 +118,9 @@ pub struct App {
     pub pending_count: u32,
     pending_g: bool,
     pub playing: bool,
+    pub playback_speed: f64,
+    pub hud_enabled: bool,
+    hud_stats: Option<Vec<crate::inspect::FrameStat>>,
     pub current_ms: i64,
     pub total_ms: i64,
     pub gap_index: usize,
@@ -165,6 +175,9 @@ impl App {
             pending_count: 0,
             pending_g: false,
             playing: false,
+            playback_speed: 1.0,
+            hud_enabled: false,
+            hud_stats: None,
             current_ms: 0,
             total_ms: cast.total_ms(),
             gap_index: 2,
@@ -211,16 +224,68 @@ impl App {
         redraw
     }
 
+    pub fn ensure_hud(&mut self, cast: &Cast) -> Result<(), String> {
+        if self.hud_enabled && self.hud_stats.is_none() {
+            self.hud_stats = Some(crate::inspect::compute_frame_stats(
+                &cast.events,
+                &cast.header,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn hud_line(&self) -> Option<String> {
+        if !self.hud_enabled {
+            return None;
+        }
+        let stats = self.hud_stats.as_ref()?;
+        if stats.is_empty() {
+            return None;
+        }
+        let cur = self.current_ms.clamp(0, self.total_ms.max(0));
+        let idx = stats
+            .partition_point(|stat| stat.start_ms <= cur)
+            .saturating_sub(1)
+            .min(stats.len() - 1);
+        let stat = stats[idx];
+        Some(format!(
+            "f {}/{}  dt {}ms  changed {}  cells {}",
+            idx,
+            stats.len(),
+            stat.dt_ms,
+            stat.changed,
+            stat.cells
+        ))
+    }
+
+    pub fn speed_label(&self) -> Option<String> {
+        if (self.playback_speed - 1.0).abs() < 1e-9 {
+            None
+        } else {
+            Some(format_speed(self.playback_speed))
+        }
+    }
+
+    pub fn set_playback_speed(&mut self, factor: f64, now: Instant) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if self.playing {
+            let current = self.progress_ms(now).clamp(0, self.total_ms.max(0));
+            self.playback_speed = factor;
+            self.play_anchor_ms = current;
+            self.anchor_instant = Some(now);
+        } else {
+            self.playback_speed = factor;
+        }
+    }
+
     pub fn bottom_status(&self) -> Option<String> {
         if let Some(task) = &self.export_task {
             return Some(match task.kind {
                 ExportKind::Frame => "exporting frame".to_string(),
                 ExportKind::Video => {
-                    let (done, total) = task
-                        .progress
-                        .lock()
-                        .map(|p| *p)
-                        .unwrap_or((0, 0));
+                    let (done, total) = task.progress.lock().map(|p| *p).unwrap_or((0, 0));
                     if total > 0 {
                         let pct = ((done as u128 * 100) / total as u128).min(100);
                         format!("exporting video {}%", pct)
@@ -261,8 +326,7 @@ impl App {
         } else {
             match result {
                 Ok(()) => {
-                    self.status_message =
-                        Some(format!("exported {}", task.output.display()));
+                    self.status_message = Some(format!("exported {}", task.output.display()));
                 }
                 Err(err) => {
                     self.message = Some(format!("export failed: {}", err));
@@ -306,9 +370,7 @@ impl App {
             return;
         }
         if from >= to {
-            self.message = Some(
-                "invalid export range: from must be less than to".to_string(),
-            );
+            self.message = Some("invalid export range: from must be less than to".to_string());
             return;
         }
         let fps = crate::media::DEFAULT_VIDEO_FPS;
@@ -316,13 +378,8 @@ impl App {
             self.message = Some(err);
             return;
         }
-        let options = match crate::media::build_render_options(
-            None,
-            &cast.header,
-            None,
-            None,
-            None,
-        ) {
+        let options = match crate::media::build_render_options(None, &cast.header, None, None, None)
+        {
             Ok(options) => options,
             Err(err) => {
                 self.message = Some(err);
@@ -391,13 +448,8 @@ impl App {
         let at_ms = visual
             .map(|(_, _, cursor)| cursor)
             .unwrap_or(self.current_ms);
-        let options = match crate::media::build_render_options(
-            None,
-            &cast.header,
-            None,
-            None,
-            None,
-        ) {
+        let options = match crate::media::build_render_options(None, &cast.header, None, None, None)
+        {
             Ok(options) => options,
             Err(err) => {
                 self.message = Some(err);
@@ -504,6 +556,8 @@ impl App {
             timeline_index: self.timeline_index.take(),
             cache_allowed: std::mem::replace(&mut self.cache_allowed, true),
             dirty: std::mem::replace(&mut self.dirty, false),
+            hud_enabled: std::mem::replace(&mut self.hud_enabled, false),
+            hud_stats: self.hud_stats.take(),
         }
     }
 
@@ -523,6 +577,8 @@ impl App {
         self.timeline_index = state.timeline_index;
         self.cache_allowed = state.cache_allowed;
         self.dirty = state.dirty;
+        self.hud_enabled = state.hud_enabled;
+        self.hud_stats = state.hud_stats;
         // 切换 tab 时折叠所有临时 UI 状态并暂停播放
         self.playing = false;
         self.anchor_instant = None;
@@ -555,8 +611,7 @@ impl App {
         self.tab_at = self.tabs.len() - 1;
         self.install_state(state);
         self.redraw_requested = true;
-        self.replay
-            .seek(&cast.events, &cast.header, 0)?;
+        self.replay.seek(&cast.events, &cast.header, 0)?;
         self.status_message = cast.recovered.as_ref().map(|r| r.message());
         Ok(())
     }
@@ -686,32 +741,16 @@ impl App {
     }
 
     fn any_dirty(&self) -> bool {
-        self.dirty
-            || self
-                .tabs
-                .iter()
-                .flatten()
-                .any(|tab| tab.state.dirty)
+        self.dirty || self.tabs.iter().flatten().any(|tab| tab.state.dirty)
     }
 
     fn other_tabs_dirty(&self) -> bool {
-        self.tabs
-            .iter()
-            .enumerate()
-            .any(|(index, slot)| {
-                index != self.tab_at
-                    && slot
-                        .as_ref()
-                        .map(|tab| tab.state.dirty)
-                        .unwrap_or(false)
-            })
+        self.tabs.iter().enumerate().any(|(index, slot)| {
+            index != self.tab_at && slot.as_ref().map(|tab| tab.state.dirty).unwrap_or(false)
+        })
     }
 
-    fn save_active(
-        &mut self,
-        cast: &mut Cast,
-        new_path: Option<&str>,
-    ) -> Result<(), String> {
+    fn save_active(&mut self, cast: &mut Cast, new_path: Option<&str>) -> Result<(), String> {
         save_cast_to(cast, new_path)?;
         self.dirty = false;
         Ok(())
@@ -751,8 +790,7 @@ impl App {
             .unwrap_or(false);
         if !valid {
             let cache_dir = timeline::default_cache_dir();
-            let index =
-                timeline::load_or_build(cast, cache_dir.as_deref(), self.cache_allowed)?;
+            let index = timeline::load_or_build(cast, cache_dir.as_deref(), self.cache_allowed)?;
             self.timeline_index = Some((self.timeline_generation, index));
         }
         Ok(Arc::clone(&self.timeline_index.as_ref().unwrap().1))
@@ -796,6 +834,7 @@ impl App {
         self.dirty = true;
         self.mode = Mode::Normal;
         self.search_state = None;
+        self.hud_stats = None;
         self.invalidate_timeline();
         self.cache_allowed = false;
         self.replay.reset(&cast.header);
@@ -908,6 +947,7 @@ impl App {
         self.current_ms = self.current_ms.min(self.total_ms);
         self.dirty = true;
         self.search_state = None;
+        self.hud_stats = None;
         self.invalidate_timeline();
         self.cache_allowed = false;
         self.replay.reset(&cast.header);
@@ -955,9 +995,11 @@ impl App {
     }
 
     fn progress_ms(&self, now: Instant) -> i64 {
-        let anchor = self.anchor_instant.unwrap_or(now);
-        let elapsed_ms = now.duration_since(anchor).as_millis() as i64;
-        self.play_anchor_ms.saturating_add(elapsed_ms)
+        let Some(anchor) = self.anchor_instant else {
+            return self.play_anchor_ms;
+        };
+        let elapsed_ms = now.saturating_duration_since(anchor).as_millis() as i64;
+        advance_source_ms(self.play_anchor_ms, elapsed_ms, self.playback_speed)
     }
 
     fn adjust_gap(&mut self, up: bool, count: u32) {
@@ -978,8 +1020,7 @@ impl App {
             if self.current_ms >= self.total_ms && self.total_ms > 0 {
                 // 播放结束后再按空格从头开始
                 self.current_ms = 0;
-                self.replay
-                    .seek(&cast.events, &cast.header, 0)?;
+                self.replay.seek(&cast.events, &cast.header, 0)?;
             }
             self.play_anchor_ms = self.current_ms;
             self.anchor_instant = Some(now);
@@ -993,8 +1034,7 @@ impl App {
             return Ok(());
         }
         let target_ms = self.progress_ms(now).min(self.total_ms);
-        self.replay
-            .seek(&cast.events, &cast.header, target_ms)?;
+        self.replay.seek(&cast.events, &cast.header, target_ms)?;
         self.current_ms = target_ms;
         if target_ms >= self.total_ms {
             self.playing = false;
@@ -1012,7 +1052,10 @@ impl App {
         if next.t_ms <= current {
             Some(std::time::Duration::from_millis(0))
         } else {
-            Some(std::time::Duration::from_millis((next.t_ms - current) as u64))
+            Some(std::time::Duration::from_millis(wall_delay_ms(
+                next.t_ms - current,
+                self.playback_speed,
+            )))
         }
     }
 
@@ -1099,10 +1142,7 @@ impl App {
                 if self.pending_count == 0 && digit == 0 {
                     return Ok(Action::Continue);
                 }
-                self.pending_count = self
-                    .pending_count
-                    .saturating_mul(10)
-                    .saturating_add(digit);
+                self.pending_count = self.pending_count.saturating_mul(10).saturating_add(digit);
                 return Ok(Action::Continue);
             }
         }
@@ -1204,6 +1244,25 @@ impl App {
             VerbId::PlayToggle => {
                 self.toggle_play(cast, now)?;
             }
+            VerbId::InfoToggle => {
+                self.hud_enabled = !self.hud_enabled;
+                if self.hud_enabled && self.hud_stats.is_none() {
+                    self.hud_stats = Some(crate::inspect::compute_frame_stats(
+                        &cast.events,
+                        &cast.header,
+                    )?);
+                }
+            }
+            VerbId::SpeedUp => {
+                if let Some(next) = speed_step(self.playback_speed, true) {
+                    self.set_playback_speed(next, now);
+                }
+            }
+            VerbId::SpeedDown => {
+                if let Some(next) = speed_step(self.playback_speed, false) {
+                    self.set_playback_speed(next, now);
+                }
+            }
             VerbId::VisualToggle => {
                 if self.mode == Mode::Visual {
                     self.current_ms = self.cursor_ms;
@@ -1290,7 +1349,7 @@ impl App {
                 }
                 Err(e) => self.message = Some(e),
             },
-            VerbId::Set => {}
+            VerbId::Set | VerbId::Speed => {}
         }
         Ok(Action::Continue)
     }
@@ -1306,12 +1365,7 @@ impl App {
     fn execute_search(&mut self, cast: &Cast, pattern: &str) -> Result<(), String> {
         self.last_pattern = Some(pattern.to_string());
         let index = self.ensure_index(cast)?;
-        let hits = search::find_all_hits(
-            &index,
-            &cast.events,
-            &cast.header,
-            pattern,
-        )?;
+        let hits = search::find_all_hits(&index, &cast.events, &cast.header, pattern)?;
         if hits.is_empty() {
             self.search_state = None;
             self.message = Some("pattern not found".to_string());
@@ -1326,12 +1380,7 @@ impl App {
         Ok(())
     }
 
-    fn navigate_search(
-        &mut self,
-        cast: &Cast,
-        forward: bool,
-        count: u32,
-    ) -> Result<(), String> {
+    fn navigate_search(&mut self, cast: &Cast, forward: bool, count: u32) -> Result<(), String> {
         if self.last_pattern.is_none() {
             self.message = Some("no previous search pattern".to_string());
             return Ok(());
@@ -1341,12 +1390,7 @@ impl App {
             // 编辑或新一轮搜索后缓存失效,按当前事件重建全部命中
             let pattern = self.last_pattern.clone().unwrap_or_default();
             let index = self.ensure_index(cast)?;
-            let hits = search::find_all_hits(
-                &index,
-                &cast.events,
-                &cast.header,
-                &pattern,
-            )?;
+            let hits = search::find_all_hits(&index, &cast.events, &cast.header, &pattern)?;
             if hits.is_empty() {
                 self.message = Some("pattern not found".to_string());
                 return Ok(());
@@ -1449,10 +1493,7 @@ impl App {
     }
 
     fn handle_search_key(&mut self, cast: &Cast, code: KeyCodeLike) -> Result<Action, String> {
-        match self
-            .search_input
-            .handle_key(prompt_key(code), false)
-        {
+        match self.search_input.handle_key(prompt_key(code), false) {
             PromptEdit::Submit => {
                 let pattern = self.search_input.take();
                 self.mode = Mode::Normal;
@@ -1494,7 +1535,11 @@ impl App {
                 self.command.clear();
                 self.completion = None;
                 self.command_from_visual = false;
-                self.mode = if was_visual { Mode::Visual } else { Mode::Normal };
+                self.mode = if was_visual {
+                    Mode::Visual
+                } else {
+                    Mode::Normal
+                };
             }
             PromptEdit::Submit => {
                 let raw_line = self.command.take();
@@ -1512,7 +1557,11 @@ impl App {
                 self.completion = None;
                 self.command_from_visual = false;
                 if line.is_empty() {
-                    self.mode = if from_visual { Mode::Visual } else { Mode::Normal };
+                    self.mode = if from_visual {
+                        Mode::Visual
+                    } else {
+                        Mode::Normal
+                    };
                     return Ok(Action::Continue);
                 }
                 self.mode = Mode::Normal;
@@ -1524,8 +1573,7 @@ impl App {
                     let start_export = matches!(name, "export-video" | "export-frame");
                     let forbidden = matches!(
                         name,
-                        "w"
-                            | "write"
+                        "w" | "write"
                             | "wq"
                             | "write-quit"
                             | "wq!"
@@ -1553,11 +1601,7 @@ impl App {
                         if args.len() != 1 {
                             self.message = Some("invalid arguments".to_string());
                         } else {
-                            self.start_export_video(
-                                cast,
-                                expand_tilde(args[0]),
-                                visual_selection,
-                            );
+                            self.start_export_video(cast, expand_tilde(args[0]), visual_selection);
                         }
                         return Ok(Action::Continue);
                     }
@@ -1565,11 +1609,7 @@ impl App {
                         if args.len() != 1 {
                             self.message = Some("invalid arguments".to_string());
                         } else {
-                            self.start_export_frame(
-                                cast,
-                                expand_tilde(args[0]),
-                                visual_selection,
-                            );
+                            self.start_export_frame(cast, expand_tilde(args[0]), visual_selection);
                         }
                         return Ok(Action::Continue);
                     }
@@ -1611,15 +1651,15 @@ impl App {
                             self.message = Some("invalid arguments".to_string());
                         } else {
                             let target = args[0].parse::<usize>().ok();
-                            if let Some(index) = target.filter(|n| (1..=self.tabs.len()).contains(n)) {
+                            if let Some(index) =
+                                target.filter(|n| (1..=self.tabs.len()).contains(n))
+                            {
                                 if let Err(e) = self.switch_tab(cast, index - 1) {
                                     self.message = Some(e);
                                 }
                             } else {
-                                self.message = Some(format!(
-                                    "tab: number must be in 1..={}",
-                                    self.tabs.len()
-                                ));
+                                self.message =
+                                    Some(format!("tab: number must be in 1..={}", self.tabs.len()));
                             }
                         }
                         return Ok(Action::Continue);
@@ -1635,9 +1675,7 @@ impl App {
                     "tabclose" | "tabclose!" => {
                         if !args.is_empty() {
                             self.message = Some("invalid arguments".to_string());
-                        } else if let Some(action) =
-                            self.close_tab(cast, name == "tabclose!")?
-                        {
+                        } else if let Some(action) = self.close_tab(cast, name == "tabclose!")? {
                             return Ok(action);
                         }
                         return Ok(Action::Continue);
@@ -1668,9 +1706,8 @@ impl App {
                         if !args.is_empty() {
                             self.message = Some("invalid arguments".to_string());
                         } else if self.any_dirty() {
-                            self.message = Some(
-                                "unsaved changes: use :q!, :w, or :wqa".to_string(),
-                            );
+                            self.message =
+                                Some("unsaved changes: use :q!, :w, or :wqa".to_string());
                         } else {
                             self.exit = true;
                             return Ok(Action::Quit);
@@ -1743,6 +1780,26 @@ impl App {
                 };
                 if spec.id == VerbId::Set {
                     self.execute_set(&args);
+                    return Ok(Action::Continue);
+                }
+                if spec.id == VerbId::Speed {
+                    match args.as_slice() {
+                        [] => {
+                            self.status_message = Some(format_speed(self.playback_speed));
+                        }
+                        [arg] => match parse_speed_factor(arg) {
+                            Some(factor) => {
+                                self.set_playback_speed(factor, now);
+                                self.status_message = Some(format_speed(self.playback_speed));
+                            }
+                            None => {
+                                self.message = Some("invalid arguments".to_string());
+                            }
+                        },
+                        _ => {
+                            self.message = Some("invalid arguments".to_string());
+                        }
+                    }
                     return Ok(Action::Continue);
                 }
                 let count = match parse_command_count(spec.count_mode, &args) {
@@ -1962,6 +2019,84 @@ fn overwrite_gaps(
     }
     normalize_gaps(&mut out, new_total_ms);
     out
+}
+
+// 以锚点为起点按倍速推进源录制时间,返回毫秒整数源时间。
+pub(crate) fn advance_source_ms(anchor_ms: i64, elapsed_ms: i64, speed: f64) -> i64 {
+    if elapsed_ms <= 0 || !speed.is_finite() || speed <= 0.0 {
+        return anchor_ms;
+    }
+    let delta = elapsed_ms as f64 * speed;
+    if !delta.is_finite() || delta >= i64::MAX as f64 {
+        return i64::MAX;
+    }
+    anchor_ms.saturating_add(delta.floor() as i64)
+}
+
+// 源时间差转换为主循环等待的墙上毫秒数。
+pub(crate) fn wall_delay_ms(source_delta_ms: i64, speed: f64) -> u64 {
+    if source_delta_ms <= 0 {
+        return 0;
+    }
+    if !speed.is_finite() || speed <= 0.0 {
+        return source_delta_ms as u64;
+    }
+    let delay = (source_delta_ms as f64 / speed).ceil();
+    if delay >= u64::MAX as f64 {
+        u64::MAX
+    } else if delay <= 0.0 {
+        0
+    } else {
+        delay as u64
+    }
+}
+
+pub(crate) fn format_speed(factor: f64) -> String {
+    format!("{}x", factor)
+}
+
+// 在 [0.25, 0.5, 1, 2, 4] 五档阶梯上移动;自定义倍速移动到相邻的严格上/下一档。
+pub(crate) fn speed_step(current: f64, up: bool) -> Option<f64> {
+    if up {
+        SPEED_LEVELS
+            .iter()
+            .copied()
+            .find(|&level| level > current + 1e-9)
+    } else {
+        SPEED_LEVELS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&level| level < current - 1e-9)
+    }
+}
+
+pub(crate) fn parse_speed_factor(text: &str) -> Option<f64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for byte in text.bytes() {
+        if byte.is_ascii_digit() {
+            digits += 1;
+        } else if byte == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let factor: f64 = text.parse().ok()?;
+    if !factor.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&factor) {
+        return None;
+    }
+    Some(factor)
 }
 
 fn prompt_key(code: KeyCodeLike) -> PromptKey {
@@ -2252,8 +2387,7 @@ mod tests {
             app.next_event_delay(&cast, t0),
             Some(Duration::from_millis(1000))
         );
-        app.tick(&cast, t0 + Duration::from_millis(1000))
-            .unwrap();
+        app.tick(&cast, t0 + Duration::from_millis(1000)).unwrap();
         assert_eq!(app.current_ms, 1000);
 
         // 播放中改 gap 不改变位置、锚点或速度
@@ -2273,8 +2407,7 @@ mod tests {
             app.next_event_delay(&cast, t0 + Duration::from_millis(1000)),
             Some(Duration::from_millis(4000))
         );
-        app.tick(&cast, t0 + Duration::from_millis(2000))
-            .unwrap();
+        app.tick(&cast, t0 + Duration::from_millis(2000)).unwrap();
         assert_eq!(app.current_ms, 2000);
 
         // gap=1d 时同样按 1x 推进
@@ -2285,8 +2418,7 @@ mod tests {
         assert_eq!(app2.gap_ms(), 86_400_000);
         app2.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
             .unwrap();
-        app2.tick(&cast, t0 + Duration::from_millis(1000))
-            .unwrap();
+        app2.tick(&cast, t0 + Duration::from_millis(1000)).unwrap();
         assert_eq!(app2.current_ms, 1000);
     }
 
@@ -2775,11 +2907,7 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('d'));
         assert!(app.dirty);
         run_command(&mut app, &mut cast, "tabclose");
-        assert!(app
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains(":tabclose!"));
+        assert!(app.message.as_deref().unwrap_or("").contains(":tabclose!"));
         assert_eq!(app.tab_count(), 2);
         assert_eq!(app.tab_index(), 1);
         run_command(&mut app, &mut cast, "tabclose!");
@@ -3008,11 +3136,7 @@ mod tests {
 
         // scratch 无路径 :w 报错
         run_command(&mut app, &mut cast, "w");
-        assert!(app
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains(":w <path>"));
+        assert!(app.message.as_deref().unwrap_or("").contains(":w <path>"));
         assert!(app.dirty);
 
         let out_path = temp_path("scratch_out.cast");
@@ -3043,7 +3167,11 @@ mod tests {
         let new_path = dir.join("new.cast");
         let mut cast = sample_cast();
         let mut app = App::new(&cast);
-        run_command(&mut app, &mut cast, &format!("tabnew {}", new_path.display()));
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("tabnew {}", new_path.display()),
+        );
         assert_eq!(app.tab_count(), 2);
         assert_eq!(app.tab_index(), 1);
         assert_eq!(cast.path, new_path);
@@ -3522,18 +3650,13 @@ mod tests {
 
         type_pattern(&mut app, &mut cast, "needle");
         assert_eq!(app.last_pattern.as_deref(), Some("needle"));
-        let masks =
-            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
-        assert_eq!(
-            masks[0][..6].iter().filter(|&&on| on).count(),
-            6
-        );
+        let masks = search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(masks[0][..6].iter().filter(|&&on| on).count(), 6);
 
         // 失败搜索也会更新 last_pattern;当前帧无匹配时高亮为空
         type_pattern(&mut app, &mut cast, "zzz");
         assert_eq!(app.last_pattern.as_deref(), Some("zzz"));
-        let masks =
-            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        let masks = search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
         assert!(masks.iter().all(|row| row.iter().all(|&on| !on)));
     }
 
@@ -3548,18 +3671,13 @@ mod tests {
         // 手动 seek 到无匹配的帧后,高亮随当前帧消失
         press(&mut app, &mut cast, KeyCodeLike::Char('h'));
         assert_eq!(app.current_ms, 0);
-        let masks =
-            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        let masks = search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
         assert!(masks.iter().all(|row| row.iter().all(|&on| !on)));
 
         press(&mut app, &mut cast, KeyCodeLike::Char('l'));
         assert_eq!(app.current_ms, 1000);
-        let masks =
-            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
-        assert_eq!(
-            masks[0][..6].iter().filter(|&&on| on).count(),
-            6
-        );
+        let masks = search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(masks[0][..6].iter().filter(|&&on| on).count(), 6);
 
         // cut 清空命中缓存但保留 last_pattern,高亮仍按当前帧计算
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
@@ -3567,23 +3685,15 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('D'));
         assert!(app.search_state.is_none());
         assert_eq!(app.current_ms, 1000);
-        let masks =
-            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
-        assert_eq!(
-            masks[0][..6].iter().filter(|&&on| on).count(),
-            6
-        );
+        let masks = search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(masks[0][..6].iter().filter(|&&on| on).count(), 6);
 
         // undo 同样清空缓存,恢复后的当前帧仍按 last_pattern 高亮
         press(&mut app, &mut cast, KeyCodeLike::Char('u'));
         assert!(app.search_state.is_none());
         assert_eq!(app.current_ms, 1000);
-        let masks =
-            search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
-        assert_eq!(
-            masks[0][..6].iter().filter(|&&on| on).count(),
-            6
-        );
+        let masks = search::highlight_masks(&app.replay.vt, app.last_pattern.as_deref().unwrap());
+        assert_eq!(masks[0][..6].iter().filter(|&&on| on).count(), 6);
     }
 
     fn three_hit_cast() -> Cast {
@@ -4341,8 +4451,7 @@ mod tests {
         let t0 = Instant::now();
         app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
             .unwrap();
-        app.tick(&cast, t0 + Duration::from_millis(500))
-            .unwrap();
+        app.tick(&cast, t0 + Duration::from_millis(500)).unwrap();
         assert_eq!(app.current_ms, 500);
         let t1 = t0 + Duration::from_millis(500);
 
@@ -4445,7 +4554,11 @@ mod tests {
             &mut cast,
             &format!("export-video {}", gif.display()),
         );
-        assert!(app.message.as_deref().unwrap_or("").contains("empty timeline"));
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("empty timeline"));
         assert!(!app.read_only);
         assert!(app.export_task.is_none());
         assert!(!gif.exists());
@@ -4453,7 +4566,11 @@ mod tests {
         let mut cast = timeline_cast();
         let mut app = App::new(&cast);
         let bad = dir.join("bad.mkv");
-        run_command(&mut app, &mut cast, &format!("export-video {}", bad.display()));
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", bad.display()),
+        );
         assert!(app.message.as_deref().unwrap_or("").contains("unsupported"));
         assert!(!app.read_only);
         assert!(!bad.exists());
@@ -4471,7 +4588,11 @@ mod tests {
         // Visual 空选区拒绝 video
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char(':'));
-        type_chars(&mut app, &mut cast, &format!("export-video {}", gif.display()));
+        type_chars(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", gif.display()),
+        );
         press(&mut app, &mut cast, KeyCodeLike::Enter);
         assert!(app.message.as_deref().unwrap_or("").contains("range"));
         assert!(!app.read_only);
@@ -4482,13 +4603,21 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('v'));
         press(&mut app, &mut cast, KeyCodeLike::Char('w'));
         press(&mut app, &mut cast, KeyCodeLike::Char(':'));
-        type_chars(&mut app, &mut cast, &format!("export-video {}", gif.display()));
+        type_chars(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", gif.display()),
+        );
         press(&mut app, &mut cast, KeyCodeLike::Enter);
         assert!(app.read_only);
         assert!(app.export_task.is_some());
         wait_export(&mut app);
         assert!(!app.read_only);
-        assert!(app.status_message.as_deref().unwrap_or("").contains("exported"));
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("exported"));
         assert!(gif.exists());
         let entries: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -4513,7 +4642,11 @@ mod tests {
         assert!(app.register.is_some());
 
         let out = dir.join("long.gif");
-        run_command(&mut app, &mut cast, &format!("export-video {}", out.display()));
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", out.display()),
+        );
         assert!(app.read_only);
         assert!(app.export_task.is_some());
         assert!(app
@@ -4582,10 +4715,16 @@ mod tests {
             ("q".to_string(), "export in progress"),
             ("q!".to_string(), "export in progress"),
             ("tabnew".to_string(), "read-only during export"),
-            (format!("e {}", dir.join("x.cast").display()), "read-only during export"),
+            (
+                format!("e {}", dir.join("x.cast").display()),
+                "read-only during export",
+            ),
             ("tabclose".to_string(), "read-only during export"),
             ("wqa".to_string(), "read-only during export"),
-            (format!("export-frame {}", png.display()), "export already running"),
+            (
+                format!("export-frame {}", png.display()),
+                "export already running",
+            ),
         ] {
             run_command(&mut app, &mut cast, &cmd);
             assert!(
@@ -4630,7 +4769,11 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('d'));
         assert_eq!(app.current_ms, 500);
         let png = dir.join("frame.png");
-        run_command(&mut app, &mut cast, &format!("export-frame {}", png.display()));
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame {}", png.display()),
+        );
         assert!(app.read_only);
         assert!(app
             .bottom_status()
@@ -4640,7 +4783,11 @@ mod tests {
         wait_export(&mut app);
         assert!(!app.read_only);
         assert!(app.message.is_none());
-        assert!(app.status_message.as_deref().unwrap_or("").contains("exported"));
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("exported"));
         assert!(png.exists());
         assert!(std::fs::metadata(&png).unwrap().len() > 0);
 
@@ -4665,7 +4812,11 @@ mod tests {
         let mut cast = long_cast(3_600_000);
         let mut app = App::new(&cast);
         let gif = dir.join("ctrl_c.gif");
-        run_command(&mut app, &mut cast, &format!("export-video {}", gif.display()));
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", gif.display()),
+        );
         assert!(app.read_only);
         let action = press(&mut app, &mut cast, KeyCodeLike::CtrlC);
         assert!(matches!(action, Action::Continue));
@@ -4721,10 +4872,7 @@ mod tests {
 
         let frame = quick_export_frame_path(Path::new("demo.cast"), 65_000).unwrap();
         let frame_name = frame.file_name().unwrap().to_string_lossy();
-        assert!(frame_name.contains(&format!(
-            "-{}.png",
-            crate::render::format_duration(65_000)
-        )));
+        assert!(frame_name.contains(&format!("-{}.png", crate::render::format_duration(65_000))));
         let video = quick_export_video_path(Path::new("demo.cast"), 65_000, 75_000).unwrap();
         let video_name = video.file_name().unwrap().to_string_lossy();
         assert!(video_name.contains(&format!(
@@ -4948,7 +5096,12 @@ mod tests {
         ] {
             run_command(&mut app, &mut cast, cmd);
             let msg = app.message.as_deref().unwrap_or("");
-            assert!(msg.contains("unknown option"), "cmd {} message {}", cmd, msg);
+            assert!(
+                msg.contains("unknown option"),
+                "cmd {} message {}",
+                cmd,
+                msg
+            );
             assert!(app.status_message.is_none());
             assert_eq!(app.current_ms, 0);
             assert_eq!(cast.events, original_events);
@@ -4995,10 +5148,7 @@ mod tests {
         let state = app.completion.as_ref().unwrap();
         assert_eq!(state.selected, 0);
         assert!(!state.selection_applied);
-        assert_eq!(
-            state.completion.candidates[0].value,
-            "seek-forward"
-        );
+        assert_eq!(state.completion.candidates[0].value, "seek-forward");
 
         // 第二次 Tab 应用当前选中项并追加空格
         press(&mut app, &mut cast, KeyCodeLike::Tab);
@@ -5140,5 +5290,303 @@ mod tests {
         assert!(matches!(action, Action::Quit));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn speed_ladder_keys_ignore_count_and_clamp_ends() {
+        let mut cast = long_cast(10_000);
+        let mut app = App::new(&cast);
+        assert_eq!(app.playback_speed, 1.0);
+        assert_eq!(app.speed_label(), None);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char(']'));
+        assert_eq!(app.playback_speed, 2.0);
+        assert_eq!(app.speed_label().as_deref(), Some("2x"));
+        press(&mut app, &mut cast, KeyCodeLike::Char(']'));
+        assert_eq!(app.playback_speed, 4.0);
+        press(&mut app, &mut cast, KeyCodeLike::Char(']'));
+        assert_eq!(app.playback_speed, 4.0);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        assert!((app.playback_speed - 0.25).abs() < 1e-12);
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        assert!((app.playback_speed - 0.25).abs() < 1e-12);
+
+        // count 被忽略,只移动一档
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(']'));
+        assert!((app.playback_speed - 0.5).abs() < 1e-12);
+
+        // 自定义倍速移动到相邻的严格上/下档
+        app.playback_speed = 3.0;
+        press(&mut app, &mut cast, KeyCodeLike::Char(']'));
+        assert_eq!(app.playback_speed, 4.0);
+        app.playback_speed = 3.0;
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        assert_eq!(app.playback_speed, 2.0);
+        app.playback_speed = 16.0;
+        press(&mut app, &mut cast, KeyCodeLike::Char(']'));
+        assert_eq!(app.playback_speed, 16.0);
+        app.playback_speed = 0.1;
+        press(&mut app, &mut cast, KeyCodeLike::Char('['));
+        assert!((app.playback_speed - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn speed_colon_command_queries_sets_and_rejects_invalid() {
+        let mut cast = sample_cast();
+        let mut app = App::new(&cast);
+        let events = cast.events.clone();
+
+        run_command(&mut app, &mut cast, "speed");
+        assert_eq!(app.status_message.as_deref(), Some("1x"));
+        assert_eq!(app.message, None);
+
+        run_command(&mut app, &mut cast, "speed 0.5");
+        assert_eq!(app.status_message.as_deref(), Some("0.5x"));
+        assert!((app.playback_speed - 0.5).abs() < 1e-12);
+        assert_eq!(app.current_ms, 0);
+        assert_eq!(cast.events, events);
+        assert!(app.undo_stack.is_empty());
+
+        for (arg, expect) in [("0.1", 0.1), ("16", 16.0)] {
+            let line = format!("speed {}", arg);
+            run_command(&mut app, &mut cast, &line);
+            assert!((app.playback_speed - expect).abs() < 1e-12);
+        }
+        for arg in ["0", "0.09", "16.1", "-1", "1e0", "abc", "1.2.3", "NaN"] {
+            let line = format!("speed {}", arg);
+            run_command(&mut app, &mut cast, &line);
+            assert_eq!(
+                app.message.as_deref(),
+                Some("invalid arguments"),
+                "arg={}",
+                arg
+            );
+            assert!((app.playback_speed - 16.0).abs() < 1e-12);
+        }
+        run_command(&mut app, &mut cast, "speed 2 3");
+        assert_eq!(app.message.as_deref(), Some("invalid arguments"));
+
+        // 暂停时改倍速不移动当前位置
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 1000);
+        let before = app.current_ms;
+        run_command(&mut app, &mut cast, "speed 1");
+        assert_eq!(app.current_ms, before);
+        assert_eq!(app.playback_speed, 1.0);
+    }
+
+    #[test]
+    fn playback_speed_reanchors_and_clamps_and_pause_only_updates_setting() {
+        use std::time::Duration;
+        let mut cast = long_cast(5000);
+        let mut app = App::new(&cast);
+        let t0 = Instant::now();
+
+        app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        assert!(app.playing);
+        assert_eq!(
+            app.next_event_delay(&cast, t0),
+            Some(Duration::from_millis(5000))
+        );
+        app.tick(&cast, t0 + Duration::from_millis(1000)).unwrap();
+        assert_eq!(app.current_ms, 1000);
+
+        // 播放中改为 2x:以当前显示源时间为新锚点,当前位置不跳
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char(']'),
+            t0 + Duration::from_millis(1000),
+        )
+        .unwrap();
+        assert_eq!(app.playback_speed, 2.0);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.play_anchor_ms, 1000);
+        assert_eq!(app.anchor_instant, Some(t0 + Duration::from_millis(1000)));
+        assert_eq!(
+            app.next_event_delay(&cast, t0 + Duration::from_millis(1000)),
+            Some(Duration::from_millis(2000))
+        );
+        app.tick(&cast, t0 + Duration::from_millis(1500)).unwrap();
+        assert_eq!(app.current_ms, 2000);
+
+        // 播放中改为 0.5x 再次重锚
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char('['),
+            t0 + Duration::from_millis(1500),
+        )
+        .unwrap();
+        assert_eq!(app.playback_speed, 1.0);
+        assert_eq!(app.play_anchor_ms, 2000);
+        app.tick(&cast, t0 + Duration::from_millis(2500)).unwrap();
+        assert_eq!(app.current_ms, 3000);
+
+        // 暂停后改倍速只更新设置
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char(' '),
+            t0 + Duration::from_millis(2500),
+        )
+        .unwrap();
+        assert!(!app.playing);
+        assert_eq!(app.current_ms, 3000);
+        run_command(&mut app, &mut cast, "speed 2");
+        assert_eq!(app.current_ms, 3000);
+        assert_eq!(app.playback_speed, 2.0);
+        app.tick(&cast, t0 + Duration::from_millis(9000)).unwrap();
+        assert_eq!(app.current_ms, 3000);
+
+        // 末端钳制并暂停;再次播放从 0 开始
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char(' '),
+            t0 + Duration::from_millis(9000),
+        )
+        .unwrap();
+        app.tick(&cast, t0 + Duration::from_millis(10_000)).unwrap();
+        assert_eq!(app.current_ms, 5000);
+        assert!(!app.playing);
+        assert_eq!(app.anchor_instant, None);
+        app.handle_key(
+            &mut cast,
+            KeyCodeLike::Char(' '),
+            t0 + Duration::from_millis(10_000),
+        )
+        .unwrap();
+        assert!(app.playing);
+        assert_eq!(app.current_ms, 0);
+        assert_eq!(app.playback_speed, 2.0);
+    }
+
+    #[test]
+    fn advance_and_wall_delay_are_pure_and_boundary_safe() {
+        assert_eq!(advance_source_ms(1000, 1000, 2.0), 3000);
+        assert_eq!(advance_source_ms(1000, 1000, 0.5), 1500);
+        assert_eq!(advance_source_ms(1000, 1, 0.25), 1000);
+        assert_eq!(advance_source_ms(1000, 3, 0.25), 1000);
+        assert_eq!(advance_source_ms(1000, 4, 0.25), 1001);
+        assert_eq!(advance_source_ms(1000, 0, 2.0), 1000);
+        assert_eq!(advance_source_ms(i64::MAX - 10, 1000, 4.0), i64::MAX);
+        assert_eq!(wall_delay_ms(1000, 2.0), 500);
+        assert_eq!(wall_delay_ms(1000, 0.5), 2000);
+        assert_eq!(wall_delay_ms(3, 2.0), 2);
+        assert_eq!(wall_delay_ms(0, 2.0), 0);
+        assert_eq!(format_speed(1.0), "1x");
+        assert_eq!(format_speed(0.5), "0.5x");
+        assert_eq!(format_speed(0.1), "0.1x");
+        assert_eq!(format_speed(16.0), "16x");
+        assert_eq!(parse_speed_factor("0.1"), Some(0.1));
+        assert_eq!(parse_speed_factor("16"), Some(16.0));
+        assert_eq!(parse_speed_factor("0.09"), None);
+        assert_eq!(parse_speed_factor("16.01"), None);
+        assert_eq!(parse_speed_factor("-1"), None);
+        assert_eq!(parse_speed_factor("1e0"), None);
+        assert_eq!(parse_speed_factor(""), None);
+    }
+
+    fn hud_cast() -> Cast {
+        let text = concat!(
+            "{\"version\":3,\"term\":{\"cols\":10,\"rows\":2}}\n",
+            "[0, \"o\", \"AA\"]\n",
+            "[0.5, \"o\", \"\\r\\nBB\"]\n",
+            "[1.5, \"o\", \"C\"]\n",
+        );
+        Cast::parse(Path::new("x.cast"), text).unwrap()
+    }
+
+    #[test]
+    fn hud_toggle_line_matches_frame_model_and_per_tab_state() {
+        let mut cast = hud_cast();
+        let other = sample_cast();
+        let mut app = App::new(&cast);
+        app.add_parked_tab(other);
+        assert_eq!(app.hud_line(), None);
+
+        // 首次开启同步计算
+        press(&mut app, &mut cast, KeyCodeLike::Char('i'));
+        assert!(app.hud_enabled);
+        assert!(app.hud_stats.is_some());
+        assert_eq!(
+            app.hud_line().as_deref(),
+            Some("f 0/3  dt 0ms  changed 0  cells 2")
+        );
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.current_ms, 500);
+        assert_eq!(
+            app.hud_line().as_deref(),
+            Some("f 1/3  dt 500ms  changed 2  cells 4")
+        );
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.current_ms, 2000);
+        assert_eq!(
+            app.hud_line().as_deref(),
+            Some("f 2/3  dt 1500ms  changed 1  cells 5")
+        );
+
+        // 关闭隐藏但保留缓存;重新开启不重算也可恢复
+        press(&mut app, &mut cast, KeyCodeLike::Char('i'));
+        assert!(!app.hud_enabled);
+        assert_eq!(app.hud_line(), None);
+        press(&mut app, &mut cast, KeyCodeLike::Char('i'));
+        assert!(app.hud_line().is_some());
+
+        // Visual 模式仍按 current_ms 所在帧显示
+        press(&mut app, &mut cast, KeyCodeLike::Char('b'));
+        assert_eq!(app.current_ms, 500);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(
+            app.hud_line().as_deref(),
+            Some("f 1/3  dt 500ms  changed 2  cells 4")
+        );
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // 每个 tab 独立开关与缓存
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert!(app.hud_enabled == false);
+        press(&mut app, &mut cast, KeyCodeLike::Char('i'));
+        assert!(app.hud_enabled);
+        assert_eq!(
+            app.hud_line().as_deref(),
+            Some("f 0/3  dt 0ms  changed 0  cells 0")
+        );
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert!(app.hud_enabled);
+        assert_eq!(
+            app.hud_line().as_deref(),
+            Some("f 1/3  dt 500ms  changed 2  cells 4")
+        );
+    }
+
+    #[test]
+    fn hud_cache_invalidates_after_edit_and_recomputes() {
+        let mut cast = hud_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('i'));
+        let before = app.hud_line().unwrap();
+        assert_eq!(before, "f 0/3  dt 0ms  changed 0  cells 2");
+
+        // Visual 选中 [0, 500] 后 d 留黑删除
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('d'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.current_ms, 0);
+        assert!(app.hud_enabled);
+        assert!(app.hud_stats.is_none());
+        app.ensure_hud(&cast).unwrap();
+        assert!(app.hud_stats.is_some());
+        let after = app.hud_line().unwrap();
+        assert_ne!(after, before);
+        // 删除区间起始清屏,首帧 cells 变为 0
+        assert!(after.contains("cells 0"), "line={}", after);
     }
 }

@@ -31,7 +31,14 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn write_cast(dir: &Path, name: &str, cols: usize, rows: usize, theme: Option<&str>, events: &str) -> PathBuf {
+fn write_cast(
+    dir: &Path,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    theme: Option<&str>,
+    events: &str,
+) -> PathBuf {
     let theme_part = theme
         .map(|t| format!(",\"theme\":{}", t))
         .unwrap_or_default();
@@ -65,12 +72,17 @@ fn assert_success(output: &Output) {
 }
 
 fn assert_failure(output: &Output) {
-    assert!(!output.status.success(), "expected failure, got {:?}", output.status);
+    assert!(
+        !output.status.success(),
+        "expected failure, got {:?}",
+        output.status
+    );
 }
 
 fn stdout_json(output: &Output) -> Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("invalid json {:?}: {}", stdout, e))
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("invalid json {:?}: {}", stdout, e))
 }
 
 fn assert_no_temp_files(dir: &Path) {
@@ -79,7 +91,11 @@ fn assert_no_temp_files(dir: &Path) {
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".tmp") || name.contains(".tmp"))
         .collect();
-    assert!(leftovers.is_empty(), "temporary files left behind: {:?}", leftovers);
+    assert!(
+        leftovers.is_empty(),
+        "temporary files left behind: {:?}",
+        leftovers
+    );
 }
 
 fn decode_gif(bytes: &[u8]) -> (Vec<(u16, Vec<u8>)>, gif::Repeat) {
@@ -132,15 +148,16 @@ fn screenshot_formats_decode_and_theme_applies() {
         let height = value["height"].as_u64().unwrap() as u32;
         assert_eq!(value["at_ms"], 0);
         assert_eq!(value["duration_ms"], 0);
-        assert_eq!(value["format"].as_str().unwrap(), if ext == "jpg" { "jpg" } else { ext });
+        assert_eq!(
+            value["format"].as_str().unwrap(),
+            if ext == "jpg" { "jpg" } else { ext }
+        );
         let img = image::open(&out).unwrap();
         assert_eq!(img.dimensions(), (width, height));
         let rgba = img.to_rgba8();
         assert_eq!(rgba.get_pixel(0, 0).0[..3], [0x10, 0x20, 0x30]);
-        let colors: std::collections::HashSet<[u8; 3]> = rgba
-            .pixels()
-            .map(|p| [p.0[0], p.0[1], p.0[2]])
-            .collect();
+        let colors: std::collections::HashSet<[u8; 3]> =
+            rgba.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
         assert!(colors.len() > 3, "sample should contain multiple colors");
     }
     let _ = fs::remove_dir_all(&dir);
@@ -420,7 +437,8 @@ fn resize_uses_fixed_video_canvas_and_actual_screenshot_size() {
     let dir = temp_dir("resize");
     let empty = dir.join("empty");
     fs::create_dir(&empty).unwrap();
-    let events = "[0, \"o\", \"AAAAA\"]\n[0.2, \"r\", \"6x2\"]\n[0.2, \"o\", \"BB\"]\n[0.1, \"x\", \"0\"]\n";
+    let events =
+        "[0, \"o\", \"AAAAA\"]\n[0.2, \"r\", \"6x2\"]\n[0.2, \"o\", \"BB\"]\n[0.1, \"x\", \"0\"]\n";
     let cast = write_cast(&dir, "resize.cast", 10, 3, None, events);
     let shot0 = dir.join("shot0.png");
     let shot1 = dir.join("shot1.png");
@@ -529,7 +547,11 @@ fn screenshot_theme_font_and_error_handling() {
     );
     assert_failure(&r);
     let stderr = String::from_utf8_lossy(&r.stderr);
-    assert!(stderr.contains("unknown theme") && stderr.contains("github-dark"), "{}", stderr);
+    assert!(
+        stderr.contains("unknown theme") && stderr.contains("github-dark"),
+        "{}",
+        stderr
+    );
 
     let r = run_cli(
         &[
@@ -544,7 +566,11 @@ fn screenshot_theme_font_and_error_handling() {
     );
     assert_failure(&r);
     let stderr = String::from_utf8_lossy(&r.stderr);
-    assert!(stderr.contains("DefinitelyMissingFontFamilyXYZ"), "{}", stderr);
+    assert!(
+        stderr.contains("DefinitelyMissingFontFamilyXYZ"),
+        "{}",
+        stderr
+    );
 
     let r = run_cli(
         &[
@@ -561,9 +587,30 @@ fn screenshot_theme_font_and_error_handling() {
     // 范围与参数错误。
     for args in [
         vec!["video", cast.to_str().unwrap(), "-o", "out.mkv"],
-        vec!["video", cast.to_str().unwrap(), "-o", "out.gif", "--from", "0.5"],
-        vec!["video", cast.to_str().unwrap(), "-o", "out.gif", "--to", "9s"],
-        vec!["video", cast.to_str().unwrap(), "-o", "out.gif", "--fps", "61"],
+        vec![
+            "video",
+            cast.to_str().unwrap(),
+            "-o",
+            "out.gif",
+            "--from",
+            "0.5",
+        ],
+        vec![
+            "video",
+            cast.to_str().unwrap(),
+            "-o",
+            "out.gif",
+            "--to",
+            "9s",
+        ],
+        vec![
+            "video",
+            cast.to_str().unwrap(),
+            "-o",
+            "out.gif",
+            "--fps",
+            "61",
+        ],
         vec!["video", cast.to_str().unwrap(), "-o", "missing_dir/out.gif"],
         vec!["screenshot", cast.to_str().unwrap(), "-o", "out.bmp"],
     ] {
@@ -591,10 +638,7 @@ fn screenshot_theme_font_and_error_handling() {
         None,
     );
     assert_success(&r);
-    assert_eq!(
-        fs::read(&out).unwrap(),
-        fs::read(&default_png).unwrap()
-    );
+    assert_eq!(fs::read(&out).unwrap(), fs::read(&default_png).unwrap());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -648,8 +692,14 @@ fn mp4_and_webm_with_real_ffmpeg_when_available() {
         );
         let info: Value = serde_json::from_slice(&probe.stdout).unwrap();
         let stream = &info["streams"][0];
-        assert_eq!(stream["width"].as_u64().unwrap(), value["width"].as_u64().unwrap());
-        assert_eq!(stream["height"].as_u64().unwrap(), value["height"].as_u64().unwrap());
+        assert_eq!(
+            stream["width"].as_u64().unwrap(),
+            value["width"].as_u64().unwrap()
+        );
+        assert_eq!(
+            stream["height"].as_u64().unwrap(),
+            value["height"].as_u64().unwrap()
+        );
         assert_eq!(stream["codec_name"].as_str().unwrap(), codec);
         assert_eq!(stream["r_frame_rate"].as_str().unwrap(), "10/1");
         let duration: f64 = info["format"]["duration"]
@@ -667,6 +717,188 @@ fn mp4_and_webm_with_real_ffmpeg_when_available() {
     assert_eq!(value["ffmpeg"]["version_ok"], true);
     assert_eq!(value["ffmpeg"]["mp4"]["supported"], true);
     assert_eq!(value["ffmpeg"]["webm"]["supported"], true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sheet_contact_sheet_grid_times_and_formats() {
+    let dir = temp_dir("sheet");
+    let empty = dir.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let events = "\
+[0, \"o\", \"A\\r\\n\"]
+[0.5, \"o\", \"B\\r\\n\"]
+[0.5, \"o\", \"C\\r\\n\"]
+[0.5, \"o\", \"D\\r\\n\"]
+[0.5, \"x\", \"0\"]
+";
+    let cast = write_cast(&dir, "sheet.cast", 10, 2, None, events);
+
+    let out = dir.join("grid.png");
+    let res = run_cli(
+        &[
+            "sheet",
+            cast.to_str().unwrap(),
+            "--every",
+            "0.5s",
+            "-o",
+            out.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(value["format"], "png");
+    assert_eq!(value["cols"], 4);
+    assert_eq!(value["count"], 5);
+    assert_eq!(
+        value["times_ms"],
+        serde_json::json!([0, 500, 1000, 1500, 2000])
+    );
+    let width = value["width"].as_u64().unwrap() as u32;
+    let height = value["height"].as_u64().unwrap() as u32;
+    let img = image::open(&out).unwrap();
+    assert_eq!(img.dimensions(), (width, height));
+    assert_eq!(value["output"], out.display().to_string());
+
+    // --at 与 dump 一样 clamp 到 total,支持重复传参和逗号分隔;--cols 2 --no-label
+    let out_at = dir.join("at.webp");
+    let res = run_cli(
+        &[
+            "sheet",
+            cast.to_str().unwrap(),
+            "--at",
+            "0,1",
+            "--at",
+            "2.5",
+            "--cols",
+            "2",
+            "--no-label",
+            "--theme",
+            "github-dark",
+            "-o",
+            out_at.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(value["format"], "webp");
+    assert_eq!(value["cols"], 2);
+    assert_eq!(value["count"], 3);
+    assert_eq!(value["times_ms"], serde_json::json!([0, 1000, 2000]));
+    let img = image::open(&out_at).unwrap();
+    assert_eq!(
+        img.dimensions(),
+        (
+            value["width"].as_u64().unwrap() as u32,
+            value["height"].as_u64().unwrap() as u32
+        )
+    );
+
+    // from/to 采样并补齐末尾 to
+    let out_range = dir.join("range.jpg");
+    let res = run_cli(
+        &[
+            "sheet",
+            cast.to_str().unwrap(),
+            "--every",
+            "600ms",
+            "--from",
+            "100ms",
+            "--to",
+            "1.5s",
+            "-o",
+            out_range.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(value["format"], "jpg");
+    assert_eq!(value["times_ms"], serde_json::json!([100, 700, 1300, 1500]));
+    assert!(image::open(&out_range).is_ok());
+
+    // 错误参数:无采样、互斥、非法间隔、非法范围、超过 256 帧
+    let bad_cases: Vec<Vec<String>> = vec![
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "-o".into(),
+            dir.join("a.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--at".into(),
+            "0".into(),
+            "--every".into(),
+            "1s".into(),
+            "-o".into(),
+            dir.join("b.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--every".into(),
+            "0".into(),
+            "-o".into(),
+            dir.join("c.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--every".into(),
+            "1s".into(),
+            "--from".into(),
+            "1s".into(),
+            "--to".into(),
+            "1s".into(),
+            "-o".into(),
+            dir.join("d.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--every".into(),
+            "1s".into(),
+            "--to".into(),
+            "3s".into(),
+            "-o".into(),
+            dir.join("e.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--every".into(),
+            "1ms".into(),
+            "-o".into(),
+            dir.join("f.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--at".into(),
+            "0".into(),
+            "-o".into(),
+            dir.join("g.gif").display().to_string(),
+        ],
+    ];
+    for args in &bad_cases {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let res = run_cli(&refs, Some(&empty));
+        assert_failure(&res);
+        assert!(!res.stderr.is_empty());
+    }
+    for name in [
+        "a.png", "b.png", "c.png", "d.png", "e.png", "f.png", "g.gif",
+    ] {
+        assert!(!dir.join(name).exists(), "{} should not exist", name);
+    }
+    assert_no_temp_files(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -185,9 +185,10 @@ pub fn complete_command(buffer: &str, config: &Config) -> Completion {
                             ));
                             if tokens.len() == 2 {
                                 append_space = false;
-                                for (value, summary) in
-                                    [("on", "enable (same as true)"), ("off", "disable (same as false)")]
-                                {
+                                for (value, summary) in [
+                                    ("on", "enable (same as true)"),
+                                    ("off", "disable (same as false)"),
+                                ] {
                                     if value.starts_with(current) {
                                         candidates.push(Candidate {
                                             value: value.to_string(),
@@ -287,10 +288,7 @@ impl CompletionState {
         };
         let start = self.token_start.min(buffer.len());
         let end = self.token_end.min(buffer.len());
-        if start <= end
-            && buffer.is_char_boundary(start)
-            && buffer.is_char_boundary(end)
-        {
+        if start <= end && buffer.is_char_boundary(start) && buffer.is_char_boundary(end) {
             buffer.replace_range(start..end, &replacement);
             self.token_start = start;
             self.token_end = start + replacement.len();
@@ -310,10 +308,7 @@ impl CompletionState {
         );
         let start = self.token_start.min(buffer.len());
         let end = self.token_end.min(buffer.len());
-        if start <= end
-            && buffer.is_char_boundary(start)
-            && buffer.is_char_boundary(end)
-        {
+        if start <= end && buffer.is_char_boundary(start) && buffer.is_char_boundary(end) {
             buffer.replace_range(start..end, &lcp);
             self.token_start = start;
             self.token_end = start + lcp.len();
@@ -345,8 +340,7 @@ impl CompletionState {
                 .selected_candidate()
                 .map(|candidate| {
                     candidate.kind == CandidateKind::Option
-                        || (candidate.kind == CandidateKind::Verb
-                            && candidate.canonical == "set")
+                        || (candidate.kind == CandidateKind::Verb && candidate.canonical == "set")
                 })
                 .unwrap_or(false)
     }
@@ -448,17 +442,25 @@ mod tests {
         assert!(names.contains(&"wq"));
         assert!(names.contains(&"next"));
         assert!(names.contains(&"prev"));
-        assert_eq!(names.last(), Some(&"set"));
+        assert_eq!(names.last(), Some(&"speed"));
         assert!(!names.contains(&"play-toggle"));
 
         let filtered = complete_command("se", &config);
         assert_eq!(
             values(&filtered),
-            vec!["seek-forward", "seek-back", "search-next", "search-prev", "set"]
+            vec![
+                "seek-forward",
+                "seek-back",
+                "search-next",
+                "search-prev",
+                "set"
+            ]
         );
         assert_eq!(filtered.replace_start, 0);
         assert_eq!(filtered.replace_end, 2);
         assert!(filtered.append_space);
+        let speed = complete_command("sp", &config);
+        assert_eq!(values(&speed), vec!["speed"]);
     }
 
     #[test]
