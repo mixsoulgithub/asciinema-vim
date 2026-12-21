@@ -822,7 +822,34 @@ fn sheet_contact_sheet_grid_times_and_formats() {
     assert_eq!(value["times_ms"], serde_json::json!([100, 700, 1300, 1500]));
     assert!(image::open(&out_range).is_ok());
 
-    // 错误参数:无采样、互斥、非法间隔、非法范围、超过 256 帧
+    // 采样数少于 --cols 时有效列数收窄,不留空尾列
+    let out_single = dir.join("single.png");
+    let res = run_cli(
+        &[
+            "sheet",
+            cast.to_str().unwrap(),
+            "--at",
+            "0",
+            "-o",
+            out_single.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(value["cols"], 1);
+    assert_eq!(value["count"], 1);
+    let img = image::open(&out_single).unwrap();
+    assert_eq!(
+        img.dimensions(),
+        (
+            value["width"].as_u64().unwrap() as u32,
+            value["height"].as_u64().unwrap() as u32
+        )
+    );
+
+    // 错误参数:无采样、互斥、--at 带 from/to、非法间隔、非法范围、超过 256 帧
     let bad_cases: Vec<Vec<String>> = vec![
         vec![
             "sheet".into(),
@@ -883,6 +910,26 @@ fn sheet_contact_sheet_grid_times_and_formats() {
             cast.display().to_string(),
             "--at".into(),
             "0".into(),
+            "--from".into(),
+            "100ms".into(),
+            "-o".into(),
+            dir.join("h.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--at".into(),
+            "0".into(),
+            "--to".into(),
+            "1s".into(),
+            "-o".into(),
+            dir.join("i.png").display().to_string(),
+        ],
+        vec![
+            "sheet".into(),
+            cast.display().to_string(),
+            "--at".into(),
+            "0".into(),
             "-o".into(),
             dir.join("g.gif").display().to_string(),
         ],
@@ -894,7 +941,7 @@ fn sheet_contact_sheet_grid_times_and_formats() {
         assert!(!res.stderr.is_empty());
     }
     for name in [
-        "a.png", "b.png", "c.png", "d.png", "e.png", "f.png", "g.gif",
+        "a.png", "b.png", "c.png", "d.png", "e.png", "f.png", "g.gif", "h.png", "i.png",
     ] {
         assert!(!dir.join(name).exists(), "{} should not exist", name);
     }

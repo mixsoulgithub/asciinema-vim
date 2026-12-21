@@ -52,13 +52,14 @@ Time arguments use the same decimal and composite duration parser as the rest of
 - `sheet --at` accepts decimal seconds (repeated and/or comma-separated) with the same parsing and clamping to `[0, total_ms]` as `dump --at`; tiles are emitted in the given order.
 - `sheet --every <dur>` accepts composite durations (`d`/`h`/`m`/`s`/`ms` and decimal seconds). `--from` defaults to `0`, `--to` defaults to the recording total, and the range must satisfy `0 <= from < to <= total_ms`. Sample times are `from + k * every` for `k = 0, 1, ...` while `t <= to`; if `to` is not on a sample point, a final frame is taken at `to`.
 - `--at` and `--every` are mutually exclusive and exactly one is required.
+- `--from` and `--to` are only valid with `--every`; combining either with `--at` is an error.
 - A sheet may contain at most 256 sampled frames; requesting more is an error suggesting a narrower range or a larger interval.
 
 ## Contact sheet layout
 
 - `sheet` renders one tile per sampled time using the same `avt` replay and `vt-render` adapter as `screenshot`/`dump`. Each tile renders the complete screen cell grid at that time, with the cursor highlighted when visible, matching the screenshot cell styling.
 - Every tile uses the Vt size of the first sampled time in the requested order as a fixed canvas. Later resizes are cropped to the top-left when larger or padded with default blank cells when smaller, matching the video export policy.
-- `--cols <n>` defaults to `4` and must be at least `1`. Tiles are ordered left-to-right, top-to-bottom; the last row is left-aligned.
+- `--cols <n>` defaults to `4` and must be at least `1`. The effective column count is `min(n, count)`, so rows with fewer tiles than `--cols` do not leave empty trailing columns. Tiles are ordered left-to-right, top-to-bottom; the last row is left-aligned.
 - Adjacent tiles are separated by exactly `1` cell column horizontally and `1` cell row vertically.
 - By default each tile has one label row above it containing the sampled time formatted with the standard `format_duration` text, drawn with the same renderer, font, and theme. `--no-label` removes the label row. Labels longer than the tile width are clipped to the tile width.
 - The reported and encoded image dimensions include the renderer's outer pixel padding, cell gaps, and label rows. `width` and `height` in the JSON summary always equal the actual encoded pixel dimensions.
@@ -97,7 +98,7 @@ Sheet summary fields:
 {"output":"sheet.png","format":"png","width":1234,"height":800,"cols":4,"count":8,"times_ms":[0,500,1000,1500,2000,2500,3000,3500]}
 ```
 
-`times_ms` lists the effective (clamped) sample times in tile order, `count` is `times_ms.len()`, and `width`/`height` match the encoded image pixels.
+`times_ms` lists the effective (clamped) sample times in tile order, `count` is `times_ms.len()`, `cols` is the effective column count (`min(requested --cols, count)`), and `width`/`height` match the encoded image pixels.
 
 ## Themes
 

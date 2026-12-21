@@ -20,8 +20,8 @@ The verb registry in `src/verbs.rs` is the single source for command-line comple
 | `write` | `w` | `write` | Save the current timeline | |
 | `quit` | `q` | `quit` | Quit without saving | |
 | `write-quit` | `wq` | `write-quit` | Save and quit | |
-| `set` | | `set [option [value]]` | Query or set a runtime option |
-| `speed` | | `speed [factor]` | Query or set playback speed (0.1..=16) |
+| `set` | | `set [option [value]]` | Query or set a runtime option | |
+| `speed` | | `speed [factor]` | Query or set playback speed (0.1..=16) | |
 
 ## Interactive verbs
 

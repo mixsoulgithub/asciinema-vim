@@ -42,6 +42,8 @@ pub struct SheetArgs {
 pub struct SheetOutput {
     pub width: u32,
     pub height: u32,
+    // 实际使用的列数:--cols 请求值不超过采样数
+    pub cols: usize,
     pub times_ms: Vec<i64>,
 }
 
@@ -206,6 +208,9 @@ pub fn parse_sheet_args(args: &[String]) -> Result<SheetArgs, String> {
     if parsed.at_ms.is_some() && parsed.every_ms.is_some() {
         return Err("--at and --every are mutually exclusive".to_string());
     }
+    if parsed.at_ms.is_some() && (parsed.from_ms.is_some() || parsed.to_ms.is_some()) {
+        return Err("--from/--to are only valid with --every".to_string());
+    }
     if parsed.at_ms.is_none() && parsed.every_ms.is_none() {
         return Err("one of --at or --every is required".to_string());
     }
@@ -295,6 +300,7 @@ impl SheetScreen {
         tiles: Vec<SheetTile>,
     ) -> SheetScreen {
         let label_rows = usize::from(!no_label);
+        let effective_cols = effective_sheet_cols(grid_cols, tiles.len());
         let (cols, rows, _) =
             sheet_dimensions(tile_cols, tile_rows, grid_cols, tiles.len(), no_label);
         SheetScreen {
@@ -303,7 +309,7 @@ impl SheetScreen {
             tile_cols,
             tile_rows,
             label_rows,
-            grid_cols,
+            grid_cols: effective_cols,
             tiles,
         }
     }
@@ -368,6 +374,11 @@ impl Screen for SheetScreen {
     }
 }
 
+fn effective_sheet_cols(cols: usize, count: usize) -> usize {
+    // 采样数少于 --cols 时不留空尾列,网格宽度按实际用到的列数收窄
+    cols.min(count).max(1)
+}
+
 pub(crate) fn sheet_dimensions(
     tile_cols: usize,
     tile_rows: usize,
@@ -375,10 +386,11 @@ pub(crate) fn sheet_dimensions(
     count: usize,
     no_label: bool,
 ) -> (usize, usize, usize) {
-    let grid_rows = count.div_ceil(cols.max(1));
+    let eff_cols = effective_sheet_cols(cols, count);
+    let grid_rows = count.div_ceil(eff_cols);
     let label_rows = usize::from(!no_label);
     let block_rows = label_rows + tile_rows;
-    let width_cells = cols * tile_cols + (cols.saturating_sub(1)) * SHEET_GAP_COLS;
+    let width_cells = eff_cols * tile_cols + (eff_cols.saturating_sub(1)) * SHEET_GAP_COLS;
     let height_cells = grid_rows * block_rows + (grid_rows.saturating_sub(1)) * SHEET_GAP_ROWS;
     (width_cells, height_cells, grid_rows)
 }
@@ -457,6 +469,7 @@ pub(crate) fn render_sheet_bytes(
     let output = SheetOutput {
         width: frame.width,
         height: frame.height,
+        cols: effective_sheet_cols(cols, times_ms.len()),
         times_ms: times_ms.to_vec(),
     };
     Ok((frame, output))
@@ -486,7 +499,7 @@ pub fn run_sheet(args: &SheetArgs) -> Result<(), String> {
             "format": format_label,
             "width": output.width,
             "height": output.height,
-            "cols": args.cols,
+            "cols": output.cols,
             "count": output.times_ms.len(),
             "times_ms": output.times_ms,
         });
@@ -587,6 +600,8 @@ mod tests {
         for list in [
             vec!["a.cast", "-o", "a.png"],
             vec!["a.cast", "--at", "0", "--every", "1s", "-o", "a.png"],
+            vec!["a.cast", "--at", "0", "--from", "1s", "-o", "a.png"],
+            vec!["a.cast", "--at", "0", "--to", "1s", "-o", "a.png"],
             vec!["a.cast", "--every", "0", "-o", "a.png"],
             vec!["a.cast", "--every", "-1s", "-o", "a.png"],
             vec!["a.cast", "--at", "bad", "-o", "a.png"],
@@ -677,6 +692,15 @@ mod tests {
         let (w, h, _) = sheet_dimensions(6, 2, 3, 4, true);
         assert_eq!(w, 3 * 6 + 2);
         assert_eq!(h, 2 * 2 + 1);
+        // 采样数少于 --cols 时不留空尾列
+        let (w, h, rows) = sheet_dimensions(6, 2, 4, 1, false);
+        assert_eq!(rows, 1);
+        assert_eq!(w, 6);
+        assert_eq!(h, 3);
+        let (w, h, rows) = sheet_dimensions(6, 2, 4, 2, true);
+        assert_eq!(rows, 1);
+        assert_eq!(w, 2 * 6 + 1);
+        assert_eq!(h, 2);
     }
 
     #[test]
@@ -729,6 +753,7 @@ mod tests {
             renderer.frame_size(w_cells, h_cells)
         );
         assert_eq!((frame.width, frame.height), (output.width, output.height));
+        assert_eq!(output.cols, 2);
         assert_eq!(output.times_ms, vec![0, 500, 5000]);
         assert_eq!(
             frame.pixels.len(),

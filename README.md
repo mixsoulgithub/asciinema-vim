@@ -20,12 +20,13 @@ Press `Space` to play or pause, `h`/`l` to seek, `v` to select a range, `d` to c
 
 ```bash
 asciinema-vim screenshot demo.cast --at 11.123 -o frame.png
+asciinema-vim sheet demo.cast --every 1s --cols 4 -o sheet.png
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.mp4
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.gif
 asciinema-vim doctor --json
 ```
 
-Screenshots and GIFs are rendered and encoded natively in Rust. Only MP4 and WebM use ffmpeg for encoding. See [Export](docs/export.md).
+Screenshots, contact sheets, and GIFs are rendered and encoded natively in Rust. Only MP4 and WebM use ffmpeg for encoding. See [Export](docs/export.md).
 
 ## Docs
 
