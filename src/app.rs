@@ -7,6 +7,7 @@ use crate::replay::Replay;
 use crate::search;
 use crate::timeline::{self, TimelineIndex};
 use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,7 +87,7 @@ struct ParkedTab {
     state: TabState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportKind {
     Video,
     Frame,
@@ -285,14 +286,13 @@ impl App {
     fn start_export_video(
         &mut self,
         cast: &Cast,
-        raw_path: &str,
+        output: PathBuf,
         visual: Option<(i64, i64, i64)>,
     ) {
         if self.export_task.is_some() || self.read_only {
             self.message = Some("export already running".to_string());
             return;
         }
-        let output = expand_tilde(raw_path);
         if let Err(err) = crate::media::video::video_format(&output) {
             self.message = Some(err);
             return;
@@ -377,14 +377,13 @@ impl App {
     fn start_export_frame(
         &mut self,
         cast: &Cast,
-        raw_path: &str,
+        output: PathBuf,
         visual: Option<(i64, i64, i64)>,
     ) {
         if self.export_task.is_some() || self.read_only {
             self.message = Some("export already running".to_string());
             return;
         }
-        let output = expand_tilde(raw_path);
         if let Err(err) = crate::media::export::screenshot_format(&output) {
             self.message = Some(err);
             return;
@@ -444,6 +443,28 @@ impl App {
             Err(err) => {
                 self.message = Some(format!("export failed: {}", err));
             }
+        }
+    }
+
+    fn quick_export(&mut self, cast: &Cast) {
+        if self.export_task.is_some() || self.read_only {
+            self.message = Some("export already running".to_string());
+            return;
+        }
+        if self.mode == Mode::Visual {
+            let from = self.visual_anchor_ms.min(self.cursor_ms);
+            let to = self.visual_anchor_ms.max(self.cursor_ms);
+            let Some(output) = quick_export_video_path(&cast.path, from, to) else {
+                self.message = Some("no file path".to_string());
+                return;
+            };
+            self.start_export_video(cast, output, Some((from, to, self.cursor_ms)));
+        } else {
+            let Some(output) = quick_export_frame_path(&cast.path, self.current_ms) else {
+                self.message = Some("no file path".to_string());
+                return;
+            };
+            self.start_export_frame(cast, output, None);
         }
     }
 
@@ -1177,6 +1198,7 @@ impl App {
                 };
                 self.goto_target(cast, target, now)?;
             }
+            VerbId::QuickExport => self.quick_export(cast),
             VerbId::GapUp => self.adjust_gap(true, count),
             VerbId::GapDown => self.adjust_gap(false, count),
             VerbId::PlayToggle => {
@@ -1531,7 +1553,11 @@ impl App {
                         if args.len() != 1 {
                             self.message = Some("invalid arguments".to_string());
                         } else {
-                            self.start_export_video(cast, args[0], visual_selection);
+                            self.start_export_video(
+                                cast,
+                                expand_tilde(args[0]),
+                                visual_selection,
+                            );
                         }
                         return Ok(Action::Continue);
                     }
@@ -1539,7 +1565,11 @@ impl App {
                         if args.len() != 1 {
                             self.message = Some("invalid arguments".to_string());
                         } else {
-                            self.start_export_frame(cast, args[0], visual_selection);
+                            self.start_export_frame(
+                                cast,
+                                expand_tilde(args[0]),
+                                visual_selection,
+                            );
                         }
                         return Ok(Action::Continue);
                     }
@@ -1753,6 +1783,34 @@ fn verb_forbidden_during_export(id: VerbId) -> bool {
             | VerbId::Quit
             | VerbId::WriteQuit
     )
+}
+
+fn quick_export_path_parts(cast_path: &Path) -> Option<(PathBuf, OsString)> {
+    if cast_path.as_os_str().is_empty() {
+        return None;
+    }
+    let stem = cast_path.file_stem()?;
+    if stem.is_empty() {
+        return None;
+    }
+    let parent = cast_path.parent().unwrap_or_else(|| Path::new(""));
+    Some((parent.to_path_buf(), stem.to_os_string()))
+}
+
+fn quick_export_frame_path(cast_path: &Path, at_ms: i64) -> Option<PathBuf> {
+    let (parent, mut name) = quick_export_path_parts(cast_path)?;
+    name.push(format!("-{}.png", crate::render::format_duration(at_ms)));
+    Some(parent.join(name))
+}
+
+fn quick_export_video_path(cast_path: &Path, from_ms: i64, to_ms: i64) -> Option<PathBuf> {
+    let (parent, mut name) = quick_export_path_parts(cast_path)?;
+    name.push(format!(
+        "-{}-{}.mp4",
+        crate::render::format_duration(from_ms),
+        crate::render::format_duration(to_ms)
+    ));
+    Some(parent.join(name))
 }
 
 fn tab_name(cast: &Cast) -> String {
@@ -4618,6 +4676,257 @@ mod tests {
         assert!(!app.read_only);
         assert_eq!(app.status_message.as_deref(), Some("export cancelled"));
         assert!(!gif.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_export_paths_follow_cast_stem_and_duration() {
+        assert_eq!(
+            quick_export_frame_path(Path::new("/data/demo.cast"), 11_123),
+            Some(PathBuf::from("/data/demo-11.123s.png"))
+        );
+        assert_eq!(
+            quick_export_frame_path(Path::new("/data/a.b.cast"), 0),
+            Some(PathBuf::from("/data/a.b-0.000s.png"))
+        );
+        assert_eq!(
+            quick_export_frame_path(Path::new("demo.cast"), 65_000),
+            Some(PathBuf::from("demo-1m5.000s.png"))
+        );
+        assert_eq!(
+            quick_export_frame_path(Path::new("/data/demo.cast"), 86_400_000),
+            Some(PathBuf::from("/data/demo-1d.png"))
+        );
+        assert_eq!(
+            quick_export_video_path(Path::new("/data/demo.cast"), 65_000, 75_000),
+            Some(PathBuf::from("/data/demo-1m5.000s-1m15.000s.mp4"))
+        );
+        assert_eq!(
+            quick_export_video_path(Path::new("clips/demo.v2.cast"), 0, 86_400_000),
+            Some(PathBuf::from("clips/demo.v2-0.000s-1d.mp4"))
+        );
+        assert_eq!(
+            quick_export_frame_path(Path::new("/data/~demo.cast"), 1_000),
+            Some(PathBuf::from("/data/~demo-1.000s.png"))
+        );
+        assert_eq!(quick_export_frame_path(Path::new(""), 1_000), None);
+        assert_eq!(quick_export_video_path(Path::new(""), 0, 1_000), None);
+        assert_eq!(quick_export_frame_path(Path::new("/"), 1_000), None);
+        assert_eq!(quick_export_frame_path(Path::new(".."), 1_000), None);
+
+        let frame = quick_export_frame_path(Path::new("demo.cast"), 65_000).unwrap();
+        let frame_name = frame.file_name().unwrap().to_string_lossy();
+        assert!(frame_name.contains(&format!(
+            "-{}.png",
+            crate::render::format_duration(65_000)
+        )));
+        let video = quick_export_video_path(Path::new("demo.cast"), 65_000, 75_000).unwrap();
+        let video_name = video.file_name().unwrap().to_string_lossy();
+        assert!(video_name.contains(&format!(
+            "-{}-{}.mp4",
+            crate::render::format_duration(65_000),
+            crate::render::format_duration(75_000)
+        )));
+        assert!(!frame_name.contains(':'));
+        assert!(!video_name.contains(':'));
+    }
+
+    #[test]
+    fn quick_export_normal_frame_uses_memory_cast_and_atomic_replace() {
+        let dir = temp_path("quick_frame");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("demo.cast");
+        let source_bytes = b"disk bytes are not a valid cast";
+        std::fs::write(&source, source_bytes).unwrap();
+
+        let mut cast = timeline_cast();
+        cast.path = source.clone();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        assert_eq!(app.current_ms, 1000);
+        let out = dir.join("demo-1.000s.png");
+        std::fs::write(&out, b"old target").unwrap();
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('2'));
+        assert_eq!(app.pending_count, 2);
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.pending_count, 0);
+        assert!(app.read_only);
+        let task = app.export_task.as_ref().unwrap();
+        assert_eq!(task.kind, ExportKind::Frame);
+        assert_eq!(task.output, out);
+        assert!(app
+            .bottom_status()
+            .as_deref()
+            .unwrap_or("")
+            .contains("exporting frame"));
+
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert!(app.message.is_none());
+        let expected = format!("exported {}", out.display());
+        assert_eq!(app.status_message.as_deref(), Some(expected.as_str()));
+        let written = std::fs::read(&out).unwrap();
+        assert_ne!(written.as_slice(), b"old target");
+        assert!(written.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        assert!(!app.dirty);
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_export_visual_video_cancels_without_clobbering_target() {
+        let dir = temp_path("quick_video");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        assert_eq!(app.visual_range(), Some((0, 3_600_000, 3_600_000)));
+        let out = dir.join("demo-0.000s-1h.mp4");
+        std::fs::write(&out, b"old target").unwrap();
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert!(app.read_only);
+        let task = app.export_task.as_ref().unwrap();
+        assert_eq!(task.kind, ExportKind::Video);
+        assert_eq!(task.output, out);
+        assert!(app
+            .bottom_status()
+            .as_deref()
+            .unwrap_or("")
+            .contains("exporting video"));
+
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert_eq!(app.status_message.as_deref(), Some("export cancelled"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old target");
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_export_rejects_empty_selection_missing_path_and_colon() {
+        let dir = temp_path("quick_errors");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = timeline_cast();
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        let range = app.visual_range();
+        let events = cast.events.clone();
+        let gaps = app.gaps.clone();
+        let undo_len = app.undo_stack.len();
+        let dirty = app.dirty;
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("invalid export range: from must be less than to")
+        );
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.visual_range(), range);
+        assert_eq!(app.current_ms, 1000);
+        assert!(!app.read_only);
+        assert!(app.export_task.is_none());
+        assert_eq!(cast.events, events);
+        assert_eq!(app.gaps, gaps);
+        assert_eq!(app.undo_stack.len(), undo_len);
+        assert_eq!(app.dirty, dirty);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        run_command(&mut app, &mut cast, "quick-export");
+        assert_eq!(app.message.as_deref(), Some("unknown command"));
+        assert!(!app.read_only);
+        assert!(app.export_task.is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // 命令和搜索输入中的 E 是普通字符
+        press(&mut app, &mut cast, KeyCodeLike::Char(':'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.command.as_str(), "E");
+        assert!(app.export_task.is_none());
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        press(&mut app, &mut cast, KeyCodeLike::Char('/'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.search_input.as_str(), "E");
+        assert!(app.export_task.is_none());
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        let mut scratch = Cast::scratch(PathBuf::new());
+        let mut scratch_app = App::new(&scratch);
+        press(&mut scratch_app, &mut scratch, KeyCodeLike::Char('E'));
+        assert_eq!(scratch_app.message.as_deref(), Some("no file path"));
+        assert_eq!(scratch_app.mode, Mode::Normal);
+        assert!(!scratch_app.read_only);
+        assert!(scratch_app.export_task.is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_export_rejects_second_task_including_after_tab_switch() {
+        let dir = temp_path("quick_running");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        cast.path = dir.join("one.cast");
+        let mut app = App::new(&cast);
+        let mut second = long_cast(3_600_000);
+        second.path = dir.join("two.cast");
+        app.add_parked_tab(second);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert!(app.read_only);
+        let first_output = dir.join("one-0.000s-1h.mp4");
+        assert_eq!(
+            app.export_task.as_ref().map(|task| task.output.clone()),
+            Some(first_output)
+        );
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.message.as_deref(), Some("export already running"));
+        assert_eq!(
+            app.export_task.as_ref().map(|task| task.output.clone()),
+            Some(dir.join("one-0.000s-1h.mp4"))
+        );
+
+        run_command(&mut app, &mut cast, "tab 2");
+        assert_eq!(app.tab_index(), 1);
+        assert!(app.read_only);
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.message.as_deref(), Some("export already running"));
+        assert_eq!(
+            app.export_task.as_ref().map(|task| task.output.clone()),
+            Some(dir.join("one-0.000s-1h.mp4"))
+        );
+        assert!(!dir.join("two-0.000s-1h.mp4").exists());
+        assert!(!dir.join("two-0.000s.png").exists());
+
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert_eq!(app.status_message.as_deref(), Some("export cancelled"));
         let entries: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())

@@ -37,6 +37,7 @@ These verbs have Normal/Visual key bindings but are not accepted as `:` commands
 | `paste-overwrite` | `P` / | Overwrite the timeline from the current time with the yanked segment |
 | `search-prompt` | `/` / | Open the search prompt |
 | `command-prompt` | `:` / | Open the command prompt |
+| `quick-export` | `E` / `E` | Export the current frame or Visual selection next to the cast |
 | `goto-start` | `gg` / `gg` | Go to the beginning |
 | `goto-end` | `G` / `G` | Go to the end of the timeline |
 | `goto-percent` | `%` / `%` | Jump to `count%` of the timeline |

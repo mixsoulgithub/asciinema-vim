@@ -5,6 +5,7 @@ pub enum VerbId {
     FrameNext,
     FramePrev,
     FrameEnd,
+    QuickExport,
     GapUp,
     GapDown,
     PlayToggle,
@@ -121,6 +122,17 @@ pub const VERBS: &[VerbSpec] = &[
         colon_enabled: true,
         usage: "frame-end [count]",
         summary: "Move to the end of the frame count frames ahead",
+    },
+    VerbSpec {
+        id: VerbId::QuickExport,
+        name: "quick-export",
+        aliases: &[],
+        normal_keys: &[Key::Char('E')],
+        visual_keys: &[Key::Char('E')],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "quick-export",
+        summary: "Export the current frame or Visual selection next to the cast",
     },
     VerbSpec {
         id: VerbId::GapUp,
@@ -508,7 +520,14 @@ mod tests {
         );
         assert_eq!(lookup_key(KeyContext::Normal, Key::Char('W')), None);
         assert_eq!(lookup_key(KeyContext::Normal, Key::Char('B')), None);
-        assert_eq!(lookup_key(KeyContext::Normal, Key::Char('E')), None);
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('E')),
+            Some(VerbId::QuickExport)
+        );
+        assert_eq!(
+            lookup_key(KeyContext::Visual, Key::Char('E')),
+            Some(VerbId::QuickExport)
+        );
         assert_eq!(
             lookup_key(KeyContext::Normal, Key::Char('%')),
             Some(VerbId::GotoPercent)
@@ -520,6 +539,7 @@ mod tests {
         assert_eq!(lookup_colon("prev").unwrap().id, VerbId::SearchPrev);
         assert!(lookup_colon("play-toggle").is_none());
         assert!(lookup_colon("visual-toggle").is_none());
+        assert!(lookup_colon("quick-export").is_none());
     }
 
     #[test]
@@ -530,6 +550,7 @@ mod tests {
             (VerbId::FrameNext, CountMode::Frames),
             (VerbId::FramePrev, CountMode::Frames),
             (VerbId::FrameEnd, CountMode::Frames),
+            (VerbId::QuickExport, CountMode::Ignore),
             (VerbId::GapUp, CountMode::Steps),
             (VerbId::GapDown, CountMode::Steps),
             (VerbId::PlayToggle, CountMode::Ignore),

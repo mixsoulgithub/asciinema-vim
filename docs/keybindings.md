@@ -11,6 +11,7 @@ Normal and Visual keys share one verb registry:
 | `frame-next` | `w` | `w` | Move to the start of frame `count` frames ahead (clamped to `total_ms`) |
 | `frame-prev` | `b` | `b` | Move to the start of frame `count` frames back (clamped to `0`) |
 | `frame-end` | `e` | `e` | Move to the end of frame `count` frames ahead (`1e` is the current frame end) |
+| `quick-export` | `E` | `E` | Ignore count |
 | `gap-up` | `k` | `k` | Move gap up `count` ladder steps |
 | `gap-down` | `j` | `j` | Move gap down `count` ladder steps |
 | `play-toggle` | `Space` | | Ignore count |
@@ -33,6 +34,8 @@ Normal and Visual keys share one verb registry:
 Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, and `P`. In Visual mode `:` opens the command prompt while preserving the anchor/cursor selection; `Esc` or empty `Enter` returns to the original Visual state, and executing a nonempty command exits to Normal. Tab keys `Ctrl+t`, `Ctrl+n`, `Ctrl+p`, and `Ctrl+w` are global and work from any mode. `g` is a two-key prefix: `gg` goes to the beginning; pressing `g` followed by any other key cancels the prefix and ignores that key. `50%` jumps to 50% of the total duration, `150%` clamps to the end. In Visual mode these motions move the cursor endpoint and keep the anchor.
 
 In Visual mode, `d` deletes `(start, end]` while preserving the total timeline duration: the deleted range shows a blank default terminal screen, and frames at and after `end` match the original timeline. `D` performs the legacy compressed cut, removing the range and shifting later events earlier. Both exit Visual mode and set `current_ms` to `start`; counts are ignored.
+
+`E` is quick export: in Normal mode it exports the current frame (`current_ms`) as a PNG, and in Visual mode it exports the selection `[min(anchor, cursor), max(anchor, cursor)]` as an MP4. Output goes next to the active tab's cast file using the cast file stem and bottom-bar duration text without colons, for example `demo-11.123s.png` or `demo-1m5.000s-1m15.000s.mp4`. Counts are ignored (`2E` equals `E`), `quick-export` has no colon command (`:quick-export` reports `E: unknown command`), and `E` in Command or Search prompts is an ordinary character. A scratch tab without a path reports `E: no file path`; an empty Visual selection reports `E: invalid export range: from must be less than to` and keeps Visual mode and the selection; pressing `E` while an export is active or the workspace is read-only reports `E: export already running`. Quick export shares the background worker, progress display, atomic overwrite, read-only rules, and cancellation behavior of `:export-frame` and `:export-video`; see [usage.md](usage.md#interactive-export) for details.
 
 Also in Visual mode, `y` copies the selected segment `(start, end]` into the session unnamed register and exits Visual mode without changing events, gaps, search state, or undo history; an empty selection is a no-op and keeps Visual mode. In Normal mode, `p` inserts the yanked segment at the current time (shifting later events and increasing total duration), while `P` overwrites the target interval starting at the current time (restoring the original target frame at its end, or extending total duration when past the end). Both ignore counts. Pasting with an empty register shows `E: nothing to paste` and changes nothing. The register lives only in the current process and is never written to the cast.
 
@@ -93,7 +96,7 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | `export-cancel` | |
 | `set [option [value]]` | |
 
-Unknown commands show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
+Unknown commands (including interactive-only verbs such as `quick-export`, `play-toggle`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
 
 ## Global
 
@@ -105,7 +108,7 @@ Unknown commands show `E: unknown command`; malformed or extra arguments show `E
 | `Ctrl+w` | Close current tab (refuses when dirty unless `:tabclose!`) |
 | `Ctrl+C` | Cancel an active export and quit after cleanup/join; otherwise restore the terminal and quit immediately, discarding changes |
 
-Tab switching always returns to Normal mode, clears prompts/completion/counts/messages, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation, playback, Visual movement, search, yank, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands are refused with `E: read-only during export` (quit commands report `E: export in progress`). See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
+Tab switching always returns to Normal mode, clears prompts/completion/counts/messages, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation, playback, Visual movement, search, yank, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands are refused with `E: read-only during export` (quit commands report `E: export in progress`), and starting another export with `E` or `:export-frame`/`:export-video` reports `E: export already running`. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
 
 ## Gap ladder
 
