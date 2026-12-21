@@ -17,6 +17,8 @@ asciinema-vim doctor --json
 
 Screenshots and GIFs are rendered and encoded natively in Rust without ffmpeg; MP4 and WebM send native-rendered RGBA frames to ffmpeg for encoding only. Options, timing semantics, themes, resize behavior, and doctor output are documented in [export.md](export.md).
 
+Machine-readable cast checks use `inspect`, `dump`, `diff`, and `check` subcommands for statistics, cell-grid snapshots, screen diffs, and threshold assertions; see [inspect.md](inspect.md).
+
 `asciinema-vim` opens one or more asciicast v3 recordings; the first file is the active tab and remaining files are opened as parked tabs. It starts paused at `0.000s`. The terminal enters alternate screen with raw input and restores it on exit, panic, confirmed quit commands, or `Ctrl+C`.
 
 ## Bottom bar

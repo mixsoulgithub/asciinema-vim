@@ -4,6 +4,7 @@ mod changes;
 mod complete;
 mod config;
 mod cut;
+mod inspect;
 mod media;
 mod prompt;
 mod render;
@@ -83,33 +84,40 @@ fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<ExitCode, String> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        raw_args.first().map(String::as_str),
+        Some("inspect") | Some("dump") | Some("diff") | Some("check")
+    ) {
+        return inspect::run(&raw_args);
+    }
     if matches!(
         raw_args.first().map(String::as_str),
         Some("screenshot") | Some("video") | Some("doctor")
     ) {
-        return media::run(&raw_args);
+        media::run(&raw_args)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let cli = config::parse_cli(&raw_args)?;
     if cli.help {
         println!(
-            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim doctor [--json]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
+            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim doctor [--json]\n       asciinema-vim inspect <cast> [--json] [--frame-gap-ms <MS>]\n       asciinema-vim dump <cast> --at <t>[,<t>...] [--json] [--format json|text|ansi] [--frame-gap-ms <MS>]\n       asciinema-vim diff <cast> --from <t1> --to <t2> [--json] [--limit <N>]\n       asciinema-vim diff <castA> <castB> --at <t> [--json] [--limit <N>]\n       asciinema-vim check <cast> [--json] [--frame-gap-ms <MS>] [--min-fps <F>] [--max-frame-gap-ms <M>] [--max-changed-cells <N>] [--max-to-blank-cells <N>] [--forbid-blank-frames]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if cli.version {
         println!("asciinema-vim {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if cli.print_config {
         print!("{}", config::DEFAULT_CONFIG_TEXT);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if let Some(init_path) = cli.init_config {
         let path = config::write_init_config(init_path.as_deref(), cli.force)?;
         println!("{}", path.display());
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if cli.files.is_empty() {
@@ -187,7 +195,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("render error: {}", e))?;
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn draw<W: Write>(
@@ -254,7 +262,7 @@ fn draw<W: Write>(
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("error: {}", msg);
             ExitCode::FAILURE

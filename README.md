@@ -31,6 +31,7 @@ Screenshots and GIFs are rendered and encoded natively in Rust. Only MP4 and Web
 
 - [Usage](docs/usage.md)
 - [Export](docs/export.md)
+- [Inspect](docs/inspect.md)
 - [Keybindings](docs/keybindings.md)
 - [Format](docs/format.md)
 - [Examples](docs/examples.md)
