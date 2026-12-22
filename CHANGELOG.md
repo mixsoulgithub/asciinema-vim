@@ -2,6 +2,13 @@
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow semantic versioning.
 
+## [0.8.0] - 2026-12-22
+
+### Added
+
+- add TUI crop box export
+- add video export speed support
+
 ## [0.7.0] - 2026-12-21
 
 ### Added
@@ -69,6 +76,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 - save atomically back to asciicast v3 with :w, :q and :wq
 - include an 80x20 example cast and automated tests
 
+[0.8.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.8.0
 [0.7.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.7.0
 [0.6.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.6.0
 [0.5.0]: https://github.com/mixsoulgithub/asciinema-vim/releases/tag/v0.5.0
