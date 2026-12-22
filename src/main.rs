@@ -16,7 +16,10 @@ mod verbs;
 use app::{App, KeyCodeLike};
 use cast::Cast;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -47,8 +50,25 @@ fn restore_terminal() {
     // 恢复顺序不重要,失败时尽量继续恢复其他状态
     let _ = disable_raw_mode();
     let mut out = io::stdout();
-    let _ = execute!(out, LeaveAlternateScreen, Show);
+    let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show);
     let _ = out.flush();
+}
+
+fn sync_mouse_capture(enabled: bool, current: &mut bool) -> Result<(), String> {
+    if *current == enabled {
+        return Ok(());
+    }
+    let mut out = io::stdout();
+    let result = if enabled {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    };
+    result
+        .and_then(|_| out.flush())
+        .map_err(|e| format!("mouse capture error: {}", e))?;
+    *current = enabled;
+    Ok(())
 }
 
 fn install_panic_hook() {
@@ -78,9 +98,23 @@ fn key_to_like(key: crossterm::event::KeyEvent) -> KeyCodeLike {
         KeyCode::Enter => KeyCodeLike::Enter,
         KeyCode::Esc => KeyCodeLike::Esc,
         KeyCode::Backspace => KeyCodeLike::Backspace,
+        KeyCode::Delete => KeyCodeLike::Delete,
+        KeyCode::Left => KeyCodeLike::Left,
+        KeyCode::Right => KeyCodeLike::Right,
+        KeyCode::Up => KeyCodeLike::Up,
+        KeyCode::Down => KeyCodeLike::Down,
         KeyCode::Tab => KeyCodeLike::Tab,
         KeyCode::BackTab => KeyCodeLike::BackTab,
         _ => KeyCodeLike::Other,
+    }
+}
+
+fn map_crop_mouse_kind(kind: MouseEventKind) -> Option<app::CropMouseKind> {
+    match kind {
+        MouseEventKind::Down(MouseButton::Left) => Some(app::CropMouseKind::Down),
+        MouseEventKind::Drag(MouseButton::Left) => Some(app::CropMouseKind::Drag),
+        MouseEventKind::Up(MouseButton::Left) => Some(app::CropMouseKind::Up),
+        _ => None,
     }
 }
 
@@ -144,6 +178,10 @@ fn run() -> Result<ExitCode, String> {
     let mut renderer = Renderer::new();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut mouse_captured = false;
+    if let Ok((cols, rows)) = crossterm::terminal::size() {
+        app.set_viewport(cols as usize, rows as usize);
+    }
 
     // 启动后停在 0 时刻,渲染 Frame(0) 和底栏
     app.replay
@@ -156,7 +194,11 @@ fn run() -> Result<ExitCode, String> {
     loop {
         app.poll_export();
         if app.exit {
+            sync_mouse_capture(false, &mut mouse_captured)?;
             break;
+        }
+        if let Ok((cols, rows)) = crossterm::terminal::size() {
+            app.set_viewport(cols as usize, rows as usize);
         }
         let now = Instant::now();
         app.tick(&cast, now)
@@ -174,7 +216,12 @@ fn run() -> Result<ExitCode, String> {
                     let action = app
                         .handle_key(&mut cast, like, Instant::now())
                         .map_err(|e| format!("replay error: {}", e))?;
+                    sync_mouse_capture(
+                        app.mode == app::Mode::Crop && !app.exit,
+                        &mut mouse_captured,
+                    )?;
                     if matches!(action, app::Action::Quit) {
+                        sync_mouse_capture(false, &mut mouse_captured)?;
                         break;
                     }
                     if app.take_redraw_requested() {
@@ -182,7 +229,28 @@ fn run() -> Result<ExitCode, String> {
                     }
                     app.poll_export();
                     if app.exit {
+                        sync_mouse_capture(false, &mut mouse_captured)?;
                         break;
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    if app.mode == app::Mode::Crop {
+                        if let Some(kind) = map_crop_mouse_kind(mouse.kind) {
+                            let (cols, rows) = crossterm::terminal::size()
+                                .map_err(|e| format!("terminal size error: {}", e))?;
+                            app.set_viewport(cols as usize, rows as usize);
+                            app.handle_crop_mouse(
+                                kind,
+                                mouse.column as usize,
+                                mouse.row as usize,
+                                cols as usize,
+                                rows as usize,
+                            );
+                            sync_mouse_capture(
+                                app.mode == app::Mode::Crop && !app.exit,
+                                &mut mouse_captured,
+                            )?;
+                        }
                     }
                 }
                 Event::Resize(_, _) => {}
@@ -224,13 +292,9 @@ fn draw<W: Write>(renderer: &mut Renderer, out: &mut W, app: &App, cast: &Cast) 
     let status = status_owned.as_deref();
     let speed_owned = app.speed_label();
     let hud_owned = app.hud_line();
-    let canvas_rows = if hud_owned.is_some() && host_rows >= 4 {
-        host_rows - 3
-    } else if host_rows >= 3 {
-        host_rows - 2
-    } else {
-        host_rows.saturating_sub(1)
-    };
+    let canvas_rows =
+        render::canvas_rows_for_layout(host_rows as usize, hud_owned.is_some() && host_rows >= 4)
+            as u16;
     let popup_lines = if app.mode == app::Mode::Command {
         app.completion
             .as_ref()
@@ -259,8 +323,42 @@ fn draw<W: Write>(renderer: &mut Renderer, out: &mut W, app: &App, cast: &Cast) 
         app.last_pattern.as_deref(),
         speed_owned.as_deref(),
         hud_owned.as_deref(),
+        app.crop_overlay(),
     )?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_mouse_mapping_accepts_only_left_down_drag_up() {
+        assert_eq!(
+            map_crop_mouse_kind(MouseEventKind::Down(MouseButton::Left)),
+            Some(app::CropMouseKind::Down)
+        );
+        assert_eq!(
+            map_crop_mouse_kind(MouseEventKind::Drag(MouseButton::Left)),
+            Some(app::CropMouseKind::Drag)
+        );
+        assert_eq!(
+            map_crop_mouse_kind(MouseEventKind::Up(MouseButton::Left)),
+            Some(app::CropMouseKind::Up)
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Up(MouseButton::Right),
+            MouseEventKind::Drag(MouseButton::Middle),
+            MouseEventKind::Moved,
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+        ] {
+            assert_eq!(map_crop_mouse_kind(kind), None, "kind={:?}", kind);
+        }
+    }
 }
 
 fn main() -> ExitCode {

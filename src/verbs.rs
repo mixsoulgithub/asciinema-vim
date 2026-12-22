@@ -6,6 +6,7 @@ pub enum VerbId {
     FramePrev,
     FrameEnd,
     QuickExport,
+    CropBox,
     GapUp,
     GapDown,
     PlayToggle,
@@ -137,6 +138,17 @@ pub const VERBS: &[VerbSpec] = &[
         colon_enabled: false,
         usage: "quick-export",
         summary: "Export the current frame or Visual selection next to the cast",
+    },
+    VerbSpec {
+        id: VerbId::CropBox,
+        name: "crop-box",
+        aliases: &[],
+        normal_keys: &[Key::Char('c')],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: false,
+        usage: "crop-box",
+        summary: "Draw a cell-aligned export crop box",
     },
     VerbSpec {
         id: VerbId::GapUp,
@@ -593,6 +605,12 @@ mod tests {
         assert_eq!(lookup_key(KeyContext::Visual, Key::Char(']')), None);
         assert_eq!(lookup_key(KeyContext::Visual, Key::Char('[')), None);
 
+        assert_eq!(
+            lookup_key(KeyContext::Normal, Key::Char('c')),
+            Some(VerbId::CropBox)
+        );
+        assert_eq!(lookup_key(KeyContext::Visual, Key::Char('c')), None);
+        assert!(lookup_colon("crop-box").is_none());
         assert_eq!(lookup_colon("speed").unwrap().id, VerbId::Speed);
         assert!(lookup_colon("info-toggle").is_none());
         assert!(lookup_colon("speed-up").is_none());
@@ -615,6 +633,7 @@ mod tests {
             (VerbId::FramePrev, CountMode::Frames),
             (VerbId::FrameEnd, CountMode::Frames),
             (VerbId::QuickExport, CountMode::Ignore),
+            (VerbId::CropBox, CountMode::Ignore),
             (VerbId::GapUp, CountMode::Steps),
             (VerbId::GapDown, CountMode::Steps),
             (VerbId::PlayToggle, CountMode::Ignore),

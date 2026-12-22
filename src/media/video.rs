@@ -12,6 +12,7 @@ use crate::cast::Cast;
 use crate::replay::Replay;
 
 use super::avt_adapter::VtScreen;
+use super::crop::{cell_rect_pixels, crop_frame, render_canvas_size, CellRect, PixelRect};
 use super::export::{cleanup_temp, print_json, rename_temp, unique_temp_path};
 use super::tools::{probe_ffmpeg, truncate_text, FfmpegInfo};
 use super::{path_extension, VideoArgs, MAX_VIDEO_FPS, MIN_VIDEO_FPS};
@@ -33,7 +34,6 @@ impl VideoFormat {
             Self::Webm => "webm",
         }
     }
-
 }
 
 pub fn video_format(path: &Path) -> Result<VideoFormat, String> {
@@ -176,6 +176,7 @@ pub fn export_video_cast<C, P>(
     output: &Path,
     options: vt_render::RenderOptions,
     ffmpeg: Option<&Path>,
+    crop: Option<CellRect>,
     cancel: &C,
     progress: &mut P,
 ) -> Result<VideoOutput, String>
@@ -201,14 +202,28 @@ where
     replay
         .seek_with_index(&cast.events, &cast.header, from_ms, Some(&index))
         .map_err(|e| format!("replay error: {}", e))?;
-    let (canvas_cols, canvas_rows) = replay.vt.size();
-    if canvas_cols == 0 || canvas_rows == 0 {
+    let (base_cols, base_rows) = replay.vt.size();
+    if base_cols == 0 || base_rows == 0 {
         return Err("recording frame has empty terminal size".to_string());
     }
-    let pixel_size = renderer.frame_size(canvas_cols, canvas_rows);
-    if pixel_size.0 == 0 || pixel_size.1 == 0 {
+    let (canvas_cols, canvas_rows) = render_canvas_size(base_cols, base_rows, crop);
+    let render_pixel_size = renderer.frame_size(canvas_cols, canvas_rows);
+    if render_pixel_size.0 == 0 || render_pixel_size.1 == 0 {
         return Err("renderer produced empty frame size".to_string());
     }
+    let (pixel_size, crop_pixels) = match crop {
+        Some(rect) => {
+            let pixels = cell_rect_pixels(
+                rect,
+                renderer.cell_size(),
+                renderer.options().padding_px,
+                render_pixel_size.0,
+                render_pixel_size.1,
+            )?;
+            ((pixels.width(), pixels.height()), Some(pixels))
+        }
+        None => (render_pixel_size, None),
+    };
 
     let mut ffmpeg_info: Option<FfmpegInfo> = None;
     match format {
@@ -228,7 +243,9 @@ where
                 fps,
                 canvas_cols,
                 canvas_rows,
+                render_pixel_size,
                 pixel_size,
+                crop_pixels,
                 cancel,
                 progress,
             )?;
@@ -250,7 +267,9 @@ where
                 fps,
                 canvas_cols,
                 canvas_rows,
+                render_pixel_size,
                 pixel_size,
+                crop_pixels,
                 format,
                 &info,
                 bg,
@@ -322,6 +341,7 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
         &args.output,
         options,
         args.ffmpeg.as_deref(),
+        None,
         &|| false,
         &mut |_, _| {},
     )?;
@@ -367,7 +387,8 @@ fn render_and_emit<F, C, P>(
     times: &[i64],
     canvas_cols: usize,
     canvas_rows: usize,
-    pixel_size: (u32, u32),
+    render_pixel_size: (u32, u32),
+    crop_pixels: Option<PixelRect>,
     cancel: &C,
     progress: &mut P,
     mut emit: F,
@@ -390,12 +411,15 @@ where
         let changed = last_applied != Some(replay.applied);
         if changed || last_frame.is_none() {
             let screen = VtScreen::with_canvas(&replay.vt, canvas_cols, canvas_rows);
-            let frame = renderer.render(&screen)?;
-            if (frame.width, frame.height) != pixel_size {
+            let mut frame = renderer.render(&screen)?;
+            if (frame.width, frame.height) != render_pixel_size {
                 return Err(format!(
                     "renderer frame size mismatch: expected {}x{}, got {}x{}",
-                    pixel_size.0, pixel_size.1, frame.width, frame.height
+                    render_pixel_size.0, render_pixel_size.1, frame.width, frame.height
                 ));
+            }
+            if let Some(rect) = crop_pixels {
+                frame = crop_frame(&frame, rect)?;
             }
             last_frame = Some(frame);
             last_applied = Some(replay.applied);
@@ -423,7 +447,9 @@ fn encode_gif<C, P>(
     fps: u32,
     canvas_cols: usize,
     canvas_rows: usize,
+    render_pixel_size: (u32, u32),
     pixel_size: (u32, u32),
+    crop_pixels: Option<PixelRect>,
     cancel: &C,
     progress: &mut P,
 ) -> Result<(), String>
@@ -431,14 +457,12 @@ where
     C: Fn() -> bool,
     P: FnMut(usize, usize),
 {
-    let width = u16::try_from(pixel_size.0)
-        .map_err(|_| "GIF width exceeds 65535".to_string())?;
-    let height = u16::try_from(pixel_size.1)
-        .map_err(|_| "GIF height exceeds 65535".to_string())?;
+    let width = u16::try_from(pixel_size.0).map_err(|_| "GIF width exceeds 65535".to_string())?;
+    let height = u16::try_from(pixel_size.1).map_err(|_| "GIF height exceeds 65535".to_string())?;
     let tmp = unique_temp_path(target)?;
     let result = (|| -> Result<(), String> {
-        let file = File::create(&tmp)
-            .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
+        let file =
+            File::create(&tmp).map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
         let mut writer = BufWriter::new(file);
         let mut encoder = gif::Encoder::new(&mut writer, width, height, &[])
             .map_err(|e| format!("failed to start gif encoder: {}", e))?;
@@ -454,7 +478,8 @@ where
             times,
             canvas_cols,
             canvas_rows,
-            pixel_size,
+            render_pixel_size,
+            crop_pixels,
             cancel,
             progress,
             |frame, index| {
@@ -548,7 +573,11 @@ pub(crate) fn build_ffmpeg_args(
         ),
         VideoFormat::Webm => {
             let encoder = info.webm_encoder();
-            args.extend(["-c:v", encoder, "-pix_fmt", "yuv420p"].iter().map(OsString::from));
+            args.extend(
+                ["-c:v", encoder, "-pix_fmt", "yuv420p"]
+                    .iter()
+                    .map(OsString::from),
+            );
             if encoder == "libvpx-vp9" {
                 args.extend(["-b:v", "0", "-crf", "30"].iter().map(OsString::from));
             } else {
@@ -572,7 +601,9 @@ fn encode_ffmpeg<C, P>(
     fps: u32,
     canvas_cols: usize,
     canvas_rows: usize,
+    render_pixel_size: (u32, u32),
     pixel_size: (u32, u32),
+    crop_pixels: Option<PixelRect>,
     format: VideoFormat,
     info: &FfmpegInfo,
     bg: vt_render::Rgb,
@@ -612,7 +643,8 @@ where
             times,
             canvas_cols,
             canvas_rows,
-            pixel_size,
+            render_pixel_size,
+            crop_pixels,
             cancel,
             progress,
             |frame, _index| {
@@ -794,7 +826,10 @@ mod tests {
     fn format_and_ffmpeg_args() {
         assert_eq!(video_format(Path::new("a.gif")).unwrap(), VideoFormat::Gif);
         assert_eq!(video_format(Path::new("a.MP4")).unwrap(), VideoFormat::Mp4);
-        assert_eq!(video_format(Path::new("a.webm")).unwrap(), VideoFormat::Webm);
+        assert_eq!(
+            video_format(Path::new("a.webm")).unwrap(),
+            VideoFormat::Webm
+        );
         assert!(video_format(Path::new("a.mkv")).is_err());
 
         let info = FfmpegInfo {
@@ -813,7 +848,10 @@ mod tests {
                 libvpx_vp9: true,
                 libvpx: true,
             },
-            formats: FormatCaps { mp4: true, webm: true },
+            formats: FormatCaps {
+                mp4: true,
+                webm: true,
+            },
             mp4_missing: Vec::new(),
             webm_missing: Vec::new(),
             notes: Vec::new(),
@@ -885,20 +923,13 @@ mod tests {
         let cast = Cast::parse(Path::new("/nonexistent/source.cast"), text).unwrap();
         let state_s = crate::cut::frame_state(&cast, 500).unwrap();
         let state_e = crate::cut::frame_state(&cast, 1000).unwrap();
-        let events =
-            crate::cut::compute_gap_delete_events(&cast, 500, 1000, &state_s, &state_e);
+        let events = crate::cut::compute_gap_delete_events(&cast, 500, 1000, &state_s, &state_e);
         let edited = Cast {
             events,
             ..cast.clone()
         };
-        let options = super::super::build_render_options(
-            None,
-            &edited.header,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let options =
+            super::super::build_render_options(None, &edited.header, None, None, None).unwrap();
         let out = dir.join("edited.gif");
         let mut last_progress = (0usize, 0usize);
         let mut progress = |done: usize, total: usize| last_progress = (done, total);
@@ -911,6 +942,7 @@ mod tests {
             &out,
             options,
             None,
+            None,
             &|| false,
             &mut progress,
         )
@@ -922,16 +954,8 @@ mod tests {
         assert!(std::fs::metadata(&out).unwrap().len() > 0);
 
         let cancelled = dir.join("cancelled.gif");
-        let options = super::super::build_render_options(
-            1.0,
-            None,
-            &edited.header,
-            None,
-            1.0,
-            None,
-            None,
-        )
-        .unwrap();
+        let options =
+            super::super::build_render_options(None, &edited.header, None, None, None).unwrap();
         let flag = std::cell::Cell::new(false);
         let cancel = || {
             if flag.get() {
@@ -950,6 +974,135 @@ mod tests {
             &cancelled,
             options,
             None,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "export cancelled");
+        assert!(!cancelled.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_crop_uses_cropped_dimensions_content_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "asciinema_vim_video_crop_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "{\"version\":3,\"term\":{\"cols\":6,\"rows\":3}}\n[0, \"o\", \"ABCDEF\\r\\nGHIJKL\\r\\nMNOPQR\"]\n[1.0, \"x\", \"0\"]\n";
+        let cast = Cast::parse(Path::new("/nonexistent/video_crop.cast"), text).unwrap();
+        let options =
+            super::super::build_render_options(None, &cast.header, None, None, None).unwrap();
+        let renderer = vt_render::Renderer::new(options.clone()).unwrap();
+        let rect = CellRect {
+            col: 4,
+            row: 1,
+            cols: 3,
+            rows: 2,
+        };
+        // vt 为 6x3, crop right=7 bottom=3, 渲染画布扩展为 7x3
+        let render_pixel_size = renderer.frame_size(7, 3);
+        let crop_pixels = cell_rect_pixels(
+            rect,
+            renderer.cell_size(),
+            renderer.options().padding_px,
+            render_pixel_size.0,
+            render_pixel_size.1,
+        )
+        .unwrap();
+        let expected_size = (crop_pixels.width(), crop_pixels.height());
+
+        let out = dir.join("crop.gif");
+        let result = export_video_cast(
+            &cast,
+            0,
+            1000,
+            5,
+            1.0,
+            &out,
+            options.clone(),
+            None,
+            Some(rect),
+            &|| false,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(result.format, VideoFormat::Gif);
+        assert_eq!(result.frames, 5);
+        assert_eq!((result.width, result.height), expected_size);
+        let bytes = std::fs::read(&out).unwrap();
+        let gif_w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let gif_h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        assert_eq!((gif_w, gif_h), expected_size);
+
+        // 每帧像素先裁剪再写出,内容与完整画布对应区域一致(含扩展补空)
+        let mut renderer = vt_render::Renderer::new(options.clone()).unwrap();
+        let mut replay = Replay::new(&cast);
+        let times = vec![0];
+        let mut emitted = Vec::new();
+        render_and_emit(
+            &cast,
+            &mut renderer,
+            &mut replay,
+            &times,
+            7,
+            3,
+            render_pixel_size,
+            Some(crop_pixels),
+            &|| false,
+            &mut |_, _| {},
+            |frame, _| {
+                emitted.push((frame.width, frame.height, frame.pixels.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut reference_renderer = vt_render::Renderer::new(options.clone()).unwrap();
+        let mut reference_replay = Replay::new(&cast);
+        reference_replay
+            .seek(&cast.events, &cast.header, 0)
+            .unwrap();
+        let screen = VtScreen::with_canvas(&reference_replay.vt, 7, 3);
+        let full = reference_renderer.render(&screen).unwrap();
+        let expected = crop_frame(&full, crop_pixels).unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            (emitted[0].0, emitted[0].1),
+            (expected.width, expected.height)
+        );
+        assert_eq!(emitted[0].2, expected.pixels);
+
+        let cancelled = dir.join("cancelled.gif");
+        let flag = std::cell::Cell::new(false);
+        let cancel = || {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        };
+        let err = export_video_cast(
+            &cast,
+            0,
+            1000,
+            5,
+            1.0,
+            &cancelled,
+            options,
+            None,
+            Some(rect),
             &cancel,
             &mut |_, _| {},
         )
@@ -1129,6 +1282,7 @@ mod tests {
             cols,
             rows,
             pixel_size,
+            None,
             &|| false,
             &mut |_, _| {},
             |frame, index| {

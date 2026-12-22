@@ -12,6 +12,7 @@ Normal and Visual keys share one verb registry:
 | `frame-prev` | `b` | `b` | Move to the start of frame `count` frames back (clamped to `0`) |
 | `frame-end` | `e` | `e` | Move to the end of frame `count` frames ahead (`1e` is the current frame end) |
 | `quick-export` | `E` | `E` | Ignore count |
+| `crop-box` | `c` | | Ignore count; enter Crop mode |
 | `gap-up` | `k` | `k` | Move gap up `count` ladder steps |
 | `gap-down` | `j` | `j` | Move gap down `count` ladder steps |
 | `play-toggle` | `Space` | | Ignore count |
@@ -34,7 +35,7 @@ Normal and Visual keys share one verb registry:
 | `goto-end` | `G` | `G` | Ignore count |
 | `goto-percent` | `%` | `%` | Jump to `count%` of total duration (clamped to 100%) |
 
-Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `Space`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, `P`, `i`, `[`, and `]`.
+Normal mode has no `d`, `D`, `y`, or `Ctrl+R` binding. Visual mode ignores unlisted keys, including `c`, `Space`, `/`, `n`, `N`, `u`, `Ctrl+R`, `p`, `P`, `i`, `[`, and `]`.
 
 `i` toggles the active tab's frame statistics HUD only in Normal mode; it ignores counts, has no `:` command, and is not bound in Visual or prompt modes. The HUD shows `f <k>/<count>  dt <ms>ms  changed <n>  cells <n>` on its own row between the timeline bar and the bottom bar when the host has at least 4 rows; on shorter terminals it is hidden while the tab keeps its enabled state and cache. See [usage.md](usage.md) for the frame statistics definitions and invalidation rules.
 
@@ -47,6 +48,34 @@ In Visual mode, `d` deletes `(start, end]` while preserving the total timeline d
 `E` is quick export: in Normal mode it exports the current frame (`current_ms`) as a PNG (never applying playback speed), and in Visual mode it exports the selection `[min(anchor, cursor), max(anchor, cursor)]` as an MP4 using the playback speed at launch as its speed snapshot (changing playback speed during the export does not affect the running task). Output goes next to the active tab's cast file using the cast file stem and bottom-bar duration text without colons, for example `demo-11.123s.png` or `demo-1m5.000s-1m15.000s.mp4`. Counts are ignored (`2E` equals `E`), `quick-export` has no colon command (`:quick-export` reports `E: unknown command`), and `E` in Command or Search prompts is an ordinary character. A scratch tab without a path reports `E: no file path`; an empty Visual selection reports `E: invalid export range: from must be less than to` and keeps Visual mode and the selection; pressing `E` while an export is active or the workspace is read-only reports `E: export already running`. Quick export shares the background worker, progress display, atomic overwrite, read-only rules, and cancellation behavior of `:export-frame` and `:export-video`; see [usage.md](usage.md#interactive-export) for details.
 
 Also in Visual mode, `y` copies the selected segment `(start, end]` into the session unnamed register and exits Visual mode without changing events, gaps, search state, or undo history; an empty selection is a no-op and keeps Visual mode. In Normal mode, `p` inserts the yanked segment at the current time (shifting later events and increasing total duration), while `P` overwrites the target interval starting at the current time (restoring the original target frame at its end, or extending total duration when past the end). Both ignore counts. Pasting with an empty register shows `E: nothing to paste` and changes nothing. The register lives only in the current process and is never written to the cast.
+
+## Crop mode
+
+Normal-mode `c` (`crop-box`, interactive-only with no colon command) enters Crop mode. It ignores and clears counts, pauses playback if playing, preserves `current_ms`, and starts `crop_cursor` at the active crop's top-left cell (or `(0,0)` when no crop is active). If the visible cast canvas is empty (zero visible columns or rows), it reports `E: no visible canvas` and stays in Normal mode without pausing. Crop mode is not available from Visual mode; prompt modes treat `c` as ordinary text.
+
+| Key | Action |
+| --- | --- |
+| `h` / `Left` | Move the spatial cursor left 1 cell, clamped to the visible cast canvas |
+| `l` / `Right` | Move right 1 cell, clamped |
+| `k` / `Up` | Move up 1 cell, clamped |
+| `j` / `Down` | Move down 1 cell, clamped |
+| `Space` | Set `crop_anchor` at the cursor when unset; clear it when set |
+| `Enter` | Confirm the normalized candidate rectangle when an anchor exists; no-op without an anchor |
+| `Esc` | Cancel the candidate and return to Normal, keeping the previous active crop |
+| `x` / `Delete` | Clear the active crop for this tab and return to Normal |
+
+The candidate rectangle is always normalized from `crop_anchor` and `crop_cursor`, so anchors may be set in any direction and 1x1, single-row, and single-column rectangles are valid. Resize clamps the cursor and anchor to the new visible canvas on the next movement or confirmation, and confirmation never produces an empty or out-of-grid rectangle. Confirmation stores the active crop, shows `crop <col>,<row> <cols>x<rows>` as a non-error status message, and exits to Normal; clearing shows `crop cleared`. All unlisted ordinary keys (including digits, `v`, `i`, `/`, `:`, `g`, `p`, `P`, `d`, `D`, `y`, `n`, `N`, `]`, `[`, `c`) are ignored in Crop mode. `Ctrl+C` keeps its global cancel/quit behavior, and global tab keys `Ctrl+t`/`Ctrl+n`/`Ctrl+p`/`Ctrl+w` exit Crop mode and clear temporary candidate state when they switch or close a tab.
+
+Mouse capture is enabled only in Crop mode. Only left-button `Down`, `Drag`, and `Up` are accepted:
+
+- `Down` inside the visible cast canvas sets `crop_anchor` and `crop_cursor` to that cell; a `Down` outside the canvas (including bottom bar/HUD/timeline rows) is ignored and does not set an anchor.
+- `Drag` updates `crop_cursor` only when an anchor exists, clamping coordinates to the visible canvas.
+- `Up` with an anchor updates/clamps the cursor, confirms the normalized rectangle, exits to Normal mode, and immediately disables mouse capture; `Up` without an anchor is ignored.
+- Right/middle buttons, wheel events, and movement without a button are ignored. Keyboard and mouse can be mixed: `Space` then mouse drag/release or `Enter` confirms, and mouse `Down` replaces an existing anchor.
+
+Leaving Crop mode (confirm, `Esc`, clear, tab switch/close, quit/panic) always disables terminal mouse capture. Normal/Visual/Command/Search modes never enable capture, so native terminal text selection and wheel behavior are unchanged there.
+
+In Crop mode the bottom bar appends a `crop (<col>,<row>)` segment with the candidate dimensions `WxH` when an anchor is set (or `active WxH` when no candidate exists); this segment comes after the speed segment and before search/count segments and follows the same four-space and right-truncation rules. The rendered overlay draws active crops with single-line box characters (`┌ ─ ┐ │ └ ┘`, `■` for 1x1), candidate crops with double-line characters (`╔ ═ ╗ ║ ╚ ╝`, `╬` for 1x1), and the Crop-mode spatial cursor cell as inverse video, clipped to the visible cast canvas. Active crops remain visible after exiting Crop mode until cleared or the tab resets.
 
 ## Count prefix
 
@@ -106,7 +135,7 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | `set [option [value]]` | |
 | `speed [factor]` | |
 
-Unknown commands (including interactive-only verbs such as `quick-export`, `play-toggle`, `info-toggle`, `speed-up`, `speed-down`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
+Unknown commands (including interactive-only verbs such as `quick-export`, `crop-box`, `play-toggle`, `info-toggle`, `speed-up`, `speed-down`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
 
 ## Global
 
@@ -118,7 +147,7 @@ Unknown commands (including interactive-only verbs such as `quick-export`, `play
 | `Ctrl+w` | Close current tab (refuses when dirty unless `:tabclose!`) |
 | `Ctrl+C` | Cancel an active export and quit after cleanup/join; otherwise restore the terminal and quit immediately, discarding changes |
 
-Tab switching always returns to Normal mode, clears prompts/completion/counts/messages, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation, playback, Visual movement, search, yank, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands are refused with `E: read-only during export` (quit commands report `E: export in progress`), and starting another export with `E` or `:export-frame`/`:export-video` reports `E: export already running`. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
+Tab switching always returns to Normal mode, clears prompts/completion/counts/messages and Crop-mode temporary state, disables Crop mouse capture, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation, playback, Visual movement, search, yank, Crop mode entry/movement/confirmation/clearing, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands are refused with `E: read-only during export` (quit commands report `E: export in progress`), and starting another export with `E` or `:export-frame`/`:export-video` reports `E: export already running`. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
 
 ## Gap ladder
 

@@ -11,6 +11,7 @@ use crate::cast::Cast;
 use crate::replay::Replay;
 
 use super::avt_adapter::VtScreen;
+use super::crop::{cell_rect_pixels, crop_frame, render_canvas_size, CellRect};
 use super::{path_extension, ScreenshotArgs};
 
 pub fn screenshot_format(path: &Path) -> Result<EncodeFormat, String> {
@@ -45,6 +46,7 @@ pub fn export_screenshot_cast<C, P>(
     at_ms: i64,
     output: &Path,
     options: vt_render::RenderOptions,
+    crop: Option<CellRect>,
     cancel: &C,
     progress: &mut P,
 ) -> Result<ScreenshotOutput, String>
@@ -67,8 +69,28 @@ where
     if cancel() {
         return Err("export cancelled".to_string());
     }
-    let screen = VtScreen::new(&replay.vt);
-    let frame = renderer.render(&screen)?;
+    let (base_cols, base_rows) = replay.vt.size();
+    let mut frame = match crop {
+        Some(rect) => {
+            let (cols, rows) = render_canvas_size(base_cols, base_rows, Some(rect));
+            let screen = VtScreen::with_canvas(&replay.vt, cols, rows);
+            renderer.render(&screen)?
+        }
+        None => {
+            let screen = VtScreen::new(&replay.vt);
+            renderer.render(&screen)?
+        }
+    };
+    if let Some(rect) = crop {
+        let pixels = cell_rect_pixels(
+            rect,
+            renderer.cell_size(),
+            renderer.options().padding_px,
+            frame.width,
+            frame.height,
+        )?;
+        frame = crop_frame(&frame, pixels)?;
+    }
     let bytes = vt_render::encode::encode(&frame, format, None)?;
     if cancel() {
         return Err("export cancelled".to_string());
@@ -101,6 +123,7 @@ pub(crate) fn run_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
         args.at_ms.unwrap_or(0),
         &args.output,
         options,
+        None,
         &|| false,
         &mut |_, _| {},
     )?;
@@ -195,6 +218,7 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::GenericImageView;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -250,9 +274,16 @@ mod tests {
         let gap_png = dir.join("gap.png");
         let options =
             super::super::build_render_options(None, &edited.header, None, None, None).unwrap();
-        let output =
-            export_screenshot_cast(&edited, 700, &gap_png, options, &|| false, &mut progress)
-                .unwrap();
+        let output = export_screenshot_cast(
+            &edited,
+            700,
+            &gap_png,
+            options,
+            None,
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
         assert_eq!(output.at_ms, 700);
         assert_eq!(output.duration_ms, 1500);
 
@@ -264,6 +295,7 @@ mod tests {
             1500,
             &restored_png,
             options,
+            None,
             &|| false,
             &mut progress,
         )
@@ -283,6 +315,7 @@ mod tests {
             700,
             &cancelled_png,
             options,
+            None,
             &|| true,
             &mut progress,
         )
@@ -295,6 +328,140 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screenshot_crop_outputs_exact_region_and_expands_canvas() {
+        let dir = temp_dir("crop");
+        let text = "{\"version\":3,\"term\":{\"cols\":6,\"rows\":3}}\n[0, \"o\", \"ABCDEF\\r\\nGHIJKL\\r\\nMNOPQR\"]\n";
+        let cast = Cast::parse(Path::new("/nonexistent/crop.cast"), text).unwrap();
+        let options =
+            super::super::build_render_options(None, &cast.header, None, None, None).unwrap();
+        let renderer = vt_render::Renderer::new(options.clone()).unwrap();
+        let mut progress = |_, _| {};
+
+        let full_png = dir.join("full.png");
+        let full_out = export_screenshot_cast(
+            &cast,
+            0,
+            &full_png,
+            options.clone(),
+            None,
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
+        let full_img = image::open(&full_png).unwrap().to_rgba8();
+        assert_eq!(
+            (full_img.width(), full_img.height()),
+            (full_out.width, full_out.height)
+        );
+
+        let rect = CellRect {
+            col: 1,
+            row: 1,
+            cols: 3,
+            rows: 1,
+        };
+        let pixels = cell_rect_pixels(
+            rect,
+            renderer.cell_size(),
+            renderer.options().padding_px,
+            full_out.width,
+            full_out.height,
+        )
+        .unwrap();
+        let crop_png = dir.join("crop.png");
+        let crop_out = export_screenshot_cast(
+            &cast,
+            0,
+            &crop_png,
+            options.clone(),
+            Some(rect),
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(
+            (crop_out.width, crop_out.height),
+            (pixels.width(), pixels.height())
+        );
+        let crop_img = image::open(&crop_png).unwrap().to_rgba8();
+        assert_eq!(
+            (crop_img.width(), crop_img.height()),
+            (pixels.width(), pixels.height())
+        );
+        let full_raw = full_img.as_raw();
+        let crop_raw = crop_img.as_raw();
+        let row_bytes = pixels.width() as usize * 4;
+        for row in 0..pixels.height() {
+            let frame_start = ((pixels.top + row) as usize * full_img.width() as usize
+                + pixels.left as usize)
+                * 4;
+            let crop_start = row as usize * row_bytes;
+            assert_eq!(
+                &crop_raw[crop_start..crop_start + row_bytes],
+                &full_raw[frame_start..frame_start + row_bytes],
+                "row {}",
+                row
+            );
+        }
+
+        for ext in ["jpg", "webp"] {
+            let path = dir.join(format!("crop.{}", ext));
+            let out = export_screenshot_cast(
+                &cast,
+                0,
+                &path,
+                options.clone(),
+                Some(rect),
+                &|| false,
+                &mut progress,
+            )
+            .unwrap();
+            let img = image::open(&path).unwrap();
+            assert_eq!(
+                img.dimensions(),
+                (pixels.width(), pixels.height()),
+                "ext={}",
+                ext
+            );
+            assert_eq!((out.width, out.height), (pixels.width(), pixels.height()));
+        }
+
+        // crop 超出当前 vt 网格时扩展画布补空白,输出尺寸仍等于框的像素尺寸
+        let extended_rect = CellRect {
+            col: 5,
+            row: 2,
+            cols: 3,
+            rows: 2,
+        };
+        let extended_png = dir.join("extended.png");
+        let extended_out = export_screenshot_cast(
+            &cast,
+            0,
+            &extended_png,
+            options.clone(),
+            Some(extended_rect),
+            &|| false,
+            &mut progress,
+        )
+        .unwrap();
+        let extended_frame = renderer.frame_size(8, 4);
+        let expected_pixels = cell_rect_pixels(
+            extended_rect,
+            renderer.cell_size(),
+            renderer.options().padding_px,
+            extended_frame.0,
+            extended_frame.1,
+        )
+        .unwrap();
+        assert_eq!(
+            (extended_out.width, extended_out.height),
+            (expected_pixels.width(), expected_pixels.height())
+        );
+        assert!(extended_png.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

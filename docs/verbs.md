@@ -30,6 +30,7 @@ These verbs have Normal/Visual key bindings but are not accepted as `:` commands
 | Name | Keys (Normal / Visual) | Summary |
 | --- | --- | --- |
 | `play-toggle` | `Space` / | Play or pause |
+| `crop-box` | `c` / | Enter cell-aligned export crop box mode |
 | `info-toggle` | `i` / | Toggle the frame statistics HUD |
 | `speed-up` | `]` / | Increase playback speed one ladder step |
 | `speed-down` | `[` / | Decrease playback speed one ladder step |

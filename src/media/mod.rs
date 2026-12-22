@@ -1,4 +1,5 @@
 pub mod avt_adapter;
+pub mod crop;
 pub mod export;
 pub mod sheet;
 pub mod tools;

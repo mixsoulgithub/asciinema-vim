@@ -2,6 +2,9 @@ use crate::cast::{Cast, Event};
 use crate::complete::{self, CompletionState};
 use crate::config::{self, Config};
 use crate::cut;
+use crate::media::crop::{
+    clamp_point_to_canvas, rect_from_clamped_corners, visible_canvas_size, CellRect, CropOverlay,
+};
 use crate::prompt::{Prompt, PromptEdit, PromptKey};
 use crate::replay::Replay;
 use crate::search;
@@ -28,11 +31,20 @@ pub enum Mode {
     Command,
     // 搜索输入模式,输入 / 进入
     Search,
+    // 裁剪框交互模式,输入 c 进入
+    Crop,
 }
 
 pub enum Action {
     Continue,
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropMouseKind {
+    Down,
+    Drag,
+    Up,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +75,7 @@ struct TabState {
     dirty: bool,
     hud_enabled: bool,
     hud_stats: Option<Vec<crate::inspect::FrameStat>>,
+    crop_rect: Option<CellRect>,
 }
 
 impl TabState {
@@ -85,6 +98,7 @@ impl TabState {
             dirty: false,
             hud_enabled: false,
             hud_stats: None,
+            crop_rect: None,
         }
     }
 }
@@ -124,6 +138,11 @@ pub struct App {
     pub playback_speed: f64,
     pub hud_enabled: bool,
     hud_stats: Option<Vec<crate::inspect::FrameStat>>,
+    pub crop_rect: Option<CellRect>,
+    pub crop_cursor: (usize, usize),
+    pub crop_anchor: Option<(usize, usize)>,
+    viewport_cols: usize,
+    viewport_rows: usize,
     pub current_ms: i64,
     pub total_ms: i64,
     pub gap_index: usize,
@@ -181,6 +200,11 @@ impl App {
             playback_speed: 1.0,
             hud_enabled: false,
             hud_stats: None,
+            crop_rect: None,
+            crop_cursor: (0, 0),
+            crop_anchor: None,
+            viewport_cols: 80,
+            viewport_rows: 24,
             current_ms: 0,
             total_ms: cast.total_ms(),
             gap_index: 2,
@@ -225,6 +249,201 @@ impl App {
         let redraw = self.redraw_requested;
         self.redraw_requested = false;
         redraw
+    }
+
+    pub fn set_viewport(&mut self, cols: usize, rows: usize) {
+        self.viewport_cols = cols;
+        self.viewport_rows = rows;
+    }
+
+    fn hud_layout_active(&self) -> bool {
+        self.hud_enabled && self.hud_stats.is_some()
+    }
+
+    pub fn visible_crop_canvas(&self) -> (usize, usize) {
+        let (vt_cols, vt_rows) = self.replay.vt.size();
+        visible_canvas_size(
+            vt_cols,
+            vt_rows,
+            self.viewport_cols,
+            self.viewport_rows,
+            self.hud_layout_active(),
+        )
+    }
+
+    fn crop_canvas_for_host(&self, host_cols: usize, host_rows: usize) -> (usize, usize) {
+        let (vt_cols, vt_rows) = self.replay.vt.size();
+        visible_canvas_size(
+            vt_cols,
+            vt_rows,
+            host_cols,
+            host_rows,
+            self.hud_layout_active(),
+        )
+    }
+
+    pub fn crop_overlay(&self) -> CropOverlay {
+        let candidate = if self.mode == Mode::Crop {
+            self.crop_anchor.map(|(ac, ar)| {
+                CellRect::from_corners(ac, ar, self.crop_cursor.0, self.crop_cursor.1)
+            })
+        } else {
+            None
+        };
+        let cursor = if self.mode == Mode::Crop {
+            Some(self.crop_cursor)
+        } else {
+            None
+        };
+        CropOverlay {
+            active: self.crop_rect,
+            candidate,
+            cursor,
+        }
+    }
+
+    fn enter_crop(&mut self) {
+        let (cols, rows) = self.visible_crop_canvas();
+        if cols == 0 || rows == 0 {
+            self.message = Some("no visible canvas".to_string());
+            return;
+        }
+        self.pause();
+        self.mode = Mode::Crop;
+        self.crop_anchor = None;
+        self.crop_cursor = self.crop_rect.map(|r| (r.col, r.row)).unwrap_or((0, 0));
+    }
+
+    fn exit_crop(&mut self) {
+        self.mode = Mode::Normal;
+        self.crop_cursor = (0, 0);
+        self.crop_anchor = None;
+    }
+
+    fn clamp_crop_state(&mut self, cols: usize, rows: usize) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        if let Some((ac, ar)) = self.crop_anchor {
+            self.crop_anchor = Some((ac.min(cols - 1), ar.min(rows - 1)));
+        }
+        self.crop_cursor = (
+            self.crop_cursor.0.min(cols - 1),
+            self.crop_cursor.1.min(rows - 1),
+        );
+    }
+
+    fn handle_crop_key(&mut self, code: KeyCodeLike) -> Result<Action, String> {
+        let (cols, rows) = self.visible_crop_canvas();
+        let has_canvas = cols > 0 && rows > 0;
+        match code {
+            KeyCodeLike::Left | KeyCodeLike::Char('h') => {
+                if has_canvas {
+                    self.clamp_crop_state(cols, rows);
+                    self.crop_cursor.0 = self.crop_cursor.0.saturating_sub(1);
+                }
+            }
+            KeyCodeLike::Right | KeyCodeLike::Char('l') => {
+                if has_canvas {
+                    self.clamp_crop_state(cols, rows);
+                    self.crop_cursor.0 = (self.crop_cursor.0 + 1).min(cols - 1);
+                }
+            }
+            KeyCodeLike::Up | KeyCodeLike::Char('k') => {
+                if has_canvas {
+                    self.clamp_crop_state(cols, rows);
+                    self.crop_cursor.1 = self.crop_cursor.1.saturating_sub(1);
+                }
+            }
+            KeyCodeLike::Down | KeyCodeLike::Char('j') => {
+                if has_canvas {
+                    self.clamp_crop_state(cols, rows);
+                    self.crop_cursor.1 = (self.crop_cursor.1 + 1).min(rows - 1);
+                }
+            }
+            KeyCodeLike::Char(' ') => {
+                if has_canvas {
+                    self.clamp_crop_state(cols, rows);
+                }
+                self.crop_anchor = if self.crop_anchor.is_none() {
+                    Some(self.crop_cursor)
+                } else {
+                    None
+                };
+            }
+            KeyCodeLike::Enter => {
+                if self.crop_anchor.is_some() && has_canvas {
+                    self.clamp_crop_state(cols, rows);
+                    if let Some((ac, ar)) = self.crop_anchor {
+                        let (cc, cr) = self.crop_cursor;
+                        if let Some(rect) = rect_from_clamped_corners(cols, rows, cc, cr, ac, ar) {
+                            self.crop_rect = Some(rect);
+                            self.status_message = Some(format!(
+                                "crop {},{} {}x{}",
+                                rect.col, rect.row, rect.cols, rect.rows
+                            ));
+                            self.exit_crop();
+                        }
+                    }
+                }
+            }
+            KeyCodeLike::Esc => self.exit_crop(),
+            KeyCodeLike::Char('x') | KeyCodeLike::Delete => {
+                self.crop_rect = None;
+                self.status_message = Some("crop cleared".to_string());
+                self.exit_crop();
+            }
+            _ => {}
+        }
+        Ok(Action::Continue)
+    }
+
+    pub fn handle_crop_mouse(
+        &mut self,
+        kind: CropMouseKind,
+        col: usize,
+        row: usize,
+        host_cols: usize,
+        host_rows: usize,
+    ) {
+        if self.mode != Mode::Crop {
+            return;
+        }
+        let (cols, rows) = self.crop_canvas_for_host(host_cols, host_rows);
+        match kind {
+            CropMouseKind::Down => {
+                if col < cols && row < rows {
+                    self.crop_anchor = Some((col, row));
+                    self.crop_cursor = (col, row);
+                }
+            }
+            CropMouseKind::Drag => {
+                if self.crop_anchor.is_some() {
+                    if let Some(point) = clamp_point_to_canvas(col, row, cols, rows) {
+                        self.crop_cursor = point;
+                    }
+                }
+            }
+            CropMouseKind::Up => {
+                if self.crop_anchor.is_some() {
+                    if let Some(point) = clamp_point_to_canvas(col, row, cols, rows) {
+                        self.crop_cursor = point;
+                        if let Some((ac, ar)) = self.crop_anchor {
+                            if let Some(rect) =
+                                rect_from_clamped_corners(cols, rows, point.0, point.1, ac, ar)
+                            {
+                                self.crop_rect = Some(rect);
+                                self.status_message = Some(format!(
+                                    "crop {},{} {}x{}",
+                                    rect.col, rect.row, rect.cols, rect.rows
+                                ));
+                                self.exit_crop();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn ensure_hud(&mut self, cast: &Cast) -> Result<(), String> {
@@ -394,6 +613,7 @@ impl App {
             }
         };
         let cast_snapshot = cast.clone();
+        let crop_snapshot = self.crop_rect;
         let speed_snapshot = speed;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new((0usize, 0usize)));
@@ -418,6 +638,7 @@ impl App {
                     &output_clone,
                     options,
                     None,
+                    crop_snapshot,
                     &cancel_fn,
                     &mut progress_fn,
                 )
@@ -467,6 +688,7 @@ impl App {
             }
         };
         let cast_snapshot = cast.clone();
+        let crop_snapshot = self.crop_rect;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new((0usize, 0usize)));
         let cancel_clone = Arc::clone(&cancel);
@@ -486,6 +708,7 @@ impl App {
                     at_ms,
                     &output_clone,
                     options,
+                    crop_snapshot,
                     &cancel_fn,
                     &mut progress_fn,
                 )
@@ -574,6 +797,7 @@ impl App {
             dirty: std::mem::replace(&mut self.dirty, false),
             hud_enabled: std::mem::replace(&mut self.hud_enabled, false),
             hud_stats: self.hud_stats.take(),
+            crop_rect: self.crop_rect.take(),
         }
     }
 
@@ -595,11 +819,14 @@ impl App {
         self.dirty = state.dirty;
         self.hud_enabled = state.hud_enabled;
         self.hud_stats = state.hud_stats;
+        self.crop_rect = state.crop_rect;
         // 切换 tab 时折叠所有临时 UI 状态并暂停播放
         self.playing = false;
         self.anchor_instant = None;
         self.play_anchor_ms = self.current_ms;
         self.mode = Mode::Normal;
+        self.crop_cursor = (0, 0);
+        self.crop_anchor = None;
         self.command.clear();
         self.search_input.clear();
         self.completion = None;
@@ -1128,6 +1355,7 @@ impl App {
             Mode::Command => self.handle_command_key(cast, code, now),
             Mode::Search => self.handle_search_key(cast, code),
             Mode::Normal | Mode::Visual => self.handle_motion_key(cast, code, now),
+            Mode::Crop => self.handle_crop_key(code),
         }
     }
 
@@ -1255,6 +1483,7 @@ impl App {
                 self.goto_target(cast, target, now)?;
             }
             VerbId::QuickExport => self.quick_export(cast),
+            VerbId::CropBox => self.enter_crop(),
             VerbId::GapUp => self.adjust_gap(true, count),
             VerbId::GapDown => self.adjust_gap(false, count),
             VerbId::PlayToggle => {
@@ -2211,6 +2440,11 @@ pub enum KeyCodeLike {
     Enter,
     Esc,
     Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
     Tab,
     BackTab,
     Other,
@@ -2220,6 +2454,7 @@ pub enum KeyCodeLike {
 mod tests {
     use super::*;
     use crate::cast::Cast;
+    use image::GenericImageView;
     use std::path::Path;
 
     fn sample_cast() -> Cast {
@@ -5571,6 +5806,560 @@ mod tests {
         assert!(matches!(action, Action::Quit));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn crop_cast() -> Cast {
+        let text = concat!(
+            "{\"version\":3,\"term\":{\"cols\":10,\"rows\":4}}\n",
+            "[0, \"o\", \"0123456789\\r\\nABCDEFGHIJ\\r\\nklmnopqrst\\r\\nUVWXYZabcd\"]\n",
+            "[1.0, \"x\", \"0\"]\n",
+        );
+        Cast::parse(Path::new("crop.cast"), text).unwrap()
+    }
+
+    #[test]
+    fn crop_enter_pauses_requires_canvas_and_initializes_cursor() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        let t0 = Instant::now();
+        app.handle_key(&mut cast, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        assert!(app.playing);
+        press(&mut app, &mut cast, KeyCodeLike::Char('5'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        assert_eq!(app.mode, Mode::Crop);
+        assert!(!app.playing);
+        assert_eq!(app.anchor_instant, None);
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.crop_cursor, (0, 0));
+        assert_eq!(app.crop_anchor, None);
+        assert_eq!(app.crop_rect, None);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // 有 active crop 时从左上角开始
+        app.crop_rect = Some(CellRect {
+            col: 3,
+            row: 2,
+            cols: 2,
+            rows: 2,
+        });
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        assert_eq!(app.mode, Mode::Crop);
+        assert_eq!(app.crop_cursor, (3, 2));
+        assert_eq!(app.crop_anchor, None);
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+
+        // 无可见画布报错,不暂停也不切换模式
+        let mut no_canvas = crop_cast();
+        let mut app2 = App::new(&no_canvas);
+        app2.handle_key(&mut no_canvas, KeyCodeLike::Char(' '), t0)
+            .unwrap();
+        app2.set_viewport(0, 24);
+        press(&mut app2, &mut no_canvas, KeyCodeLike::Char('c'));
+        assert_eq!(app2.mode, Mode::Normal);
+        assert_eq!(app2.message.as_deref(), Some("no visible canvas"));
+        assert!(app2.playing);
+        app2.set_viewport(10, 1);
+        press(&mut app2, &mut no_canvas, KeyCodeLike::Char('c'));
+        assert_eq!(app2.mode, Mode::Normal);
+        assert_eq!(app2.message.as_deref(), Some("no visible canvas"));
+        assert!(app2.playing);
+    }
+
+    #[test]
+    fn crop_keyboard_moves_anchor_confirm_esc_clear_and_ignores_keys() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        assert_eq!(app.mode, Mode::Crop);
+
+        // 移动与边界 clamp
+        press(&mut app, &mut cast, KeyCodeLike::Left);
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Up);
+        press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+        assert_eq!(app.crop_cursor, (0, 0));
+        press(&mut app, &mut cast, KeyCodeLike::Down);
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        press(&mut app, &mut cast, KeyCodeLike::Right);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Up);
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        assert_eq!(app.crop_cursor, (1, 1));
+
+        // anchor 设置/取消,Enter 归一化
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert_eq!(app.crop_anchor, Some((1, 1)));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert_eq!(app.crop_anchor, None);
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        assert_eq!(app.crop_cursor, (0, 2));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        let rect = app.crop_rect.unwrap();
+        assert_eq!(
+            rect,
+            CellRect {
+                col: 0,
+                row: 1,
+                cols: 2,
+                rows: 2
+            }
+        );
+        assert_eq!(app.status_message.as_deref(), Some("crop 0,1 2x2"));
+        assert_eq!(app.crop_anchor, None);
+        assert_eq!(app.crop_cursor, (0, 0));
+
+        // Enter 无 anchor 为 no-op
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Crop);
+        assert_eq!(app.crop_rect, Some(rect));
+
+        // Esc 保留旧 active
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.crop_rect, Some(rect));
+        assert_eq!(app.crop_anchor, None);
+
+        // 单列/1x1 合法
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 0,
+                row: 1,
+                cols: 1,
+                rows: 1
+            })
+        );
+
+        // 未列出的普通键全部忽略
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        let before_cursor = app.crop_cursor;
+        let before_rect = app.crop_rect;
+        for key in [
+            KeyCodeLike::Char('v'),
+            KeyCodeLike::Char('i'),
+            KeyCodeLike::Char('/'),
+            KeyCodeLike::Char(':'),
+            KeyCodeLike::Char('g'),
+            KeyCodeLike::Char('p'),
+            KeyCodeLike::Char('P'),
+            KeyCodeLike::Char('d'),
+            KeyCodeLike::Char('D'),
+            KeyCodeLike::Char('y'),
+            KeyCodeLike::Char('n'),
+            KeyCodeLike::Char('N'),
+            KeyCodeLike::Char(']'),
+            KeyCodeLike::Char('['),
+            KeyCodeLike::Char('5'),
+            KeyCodeLike::Char('c'),
+        ] {
+            press(&mut app, &mut cast, key);
+            assert_eq!(app.mode, Mode::Crop, "key={:?}", key);
+            assert_eq!(app.crop_cursor, before_cursor);
+            assert_eq!(app.crop_anchor, None);
+            assert_eq!(app.crop_rect, before_rect);
+            assert_eq!(app.pending_count, 0);
+        }
+        press(&mut app, &mut cast, KeyCodeLike::Char('x'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.status_message.as_deref(), Some("crop cleared"));
+
+        // Delete 同样清除
+        app.crop_rect = Some(CellRect {
+            col: 1,
+            row: 1,
+            cols: 2,
+            rows: 2,
+        });
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Delete);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.status_message.as_deref(), Some("crop cleared"));
+    }
+
+    #[test]
+    fn crop_resize_clamps_cursor_and_confirm_to_visible_grid() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        for _ in 0..5 {
+            press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        }
+        for _ in 0..2 {
+            press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        }
+        assert_eq!(app.crop_cursor, (5, 2));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert_eq!(app.crop_anchor, Some((5, 2)));
+        for _ in 0..4 {
+            press(&mut app, &mut cast, KeyCodeLike::Char('h'));
+        }
+        press(&mut app, &mut cast, KeyCodeLike::Char('k'));
+        assert_eq!(app.crop_cursor, (1, 1));
+
+        // 宿主 4x4 -> 无 HUD 时 canvas_rows=2,可见区域 4x2
+        app.set_viewport(4, 4);
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 1,
+                row: 1,
+                cols: 3,
+                rows: 1
+            })
+        );
+
+        // resize 后先移动:先把旧光标 clamp 到新可见区域再移动
+        app.crop_rect = Some(CellRect {
+            col: 5,
+            row: 3,
+            cols: 1,
+            rows: 1,
+        });
+        app.set_viewport(10, 24);
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        assert_eq!(app.crop_cursor, (5, 3));
+        app.set_viewport(3, 4);
+        press(&mut app, &mut cast, KeyCodeLike::Right);
+        assert_eq!(app.crop_cursor, (2, 1));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 2,
+                row: 1,
+                cols: 1,
+                rows: 1
+            })
+        );
+    }
+
+    #[test]
+    fn crop_mouse_flow_ignores_outside_and_clamps_drag_up() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+
+        // Down 在画布外:不设置 anchor,之后 Up/Drag 忽略
+        app.handle_crop_mouse(CropMouseKind::Down, 20, 0, 80, 24);
+        assert_eq!(app.crop_anchor, None);
+        app.handle_crop_mouse(CropMouseKind::Up, 2, 2, 80, 24);
+        assert_eq!(app.mode, Mode::Crop);
+        app.handle_crop_mouse(CropMouseKind::Drag, 2, 2, 80, 24);
+        assert_eq!(app.crop_cursor, (0, 0));
+
+        // 底栏/非画布行视为画布外
+        app.set_viewport(10, 4);
+        app.handle_crop_mouse(CropMouseKind::Down, 1, 2, 10, 4);
+        assert_eq!(app.crop_anchor, None);
+        app.set_viewport(10, 24);
+
+        // 正常 Down/Drag/Up,Up 越界 clamp 到可见画布
+        app.handle_crop_mouse(CropMouseKind::Down, 2, 1, 80, 24);
+        assert_eq!(app.crop_anchor, Some((2, 1)));
+        assert_eq!(app.crop_cursor, (2, 1));
+        app.handle_crop_mouse(CropMouseKind::Drag, 5, 3, 80, 24);
+        assert_eq!(app.crop_cursor, (5, 3));
+        assert_eq!(app.crop_anchor, Some((2, 1)));
+        app.handle_crop_mouse(CropMouseKind::Up, 99, 99, 80, 24);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 2,
+                row: 1,
+                cols: 8,
+                rows: 3
+            })
+        );
+        assert_eq!(app.status_message.as_deref(), Some("crop 2,1 8x3"));
+        assert_eq!(app.crop_anchor, None);
+
+        // 键盘 Space 设 anchor 后可鼠标 Drag/Up 确认
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        assert_eq!(app.crop_cursor, (2, 1));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        app.handle_crop_mouse(CropMouseKind::Drag, 4, 2, 80, 24);
+        assert_eq!(app.crop_cursor, (4, 2));
+        app.handle_crop_mouse(CropMouseKind::Up, 4, 2, 80, 24);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 2,
+                row: 1,
+                cols: 3,
+                rows: 2
+            })
+        );
+    }
+
+    #[test]
+    fn crop_state_is_per_tab_and_reset_on_new_or_reloaded_document() {
+        let dir = temp_path("crop_tabs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = crop_cast();
+        cast.path = dir.join("one.cast");
+        let mut second = crop_cast();
+        second.path = dir.join("two.cast");
+        let mut app = App::new(&cast);
+        app.add_parked_tab(second);
+
+        // tab1 建立 crop
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        let tab1_crop = CellRect {
+            col: 1,
+            row: 0,
+            cols: 2,
+            rows: 1,
+        };
+        assert_eq!(app.crop_rect, Some(tab1_crop));
+
+        // 切到 tab2:自身 crop 为空
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert_eq!(app.tab_index(), 1);
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.crop_anchor, None);
+        assert_eq!(app.crop_cursor, (0, 0));
+
+        // tab2 建立 crop 并留下未确认候选,切回 tab1 应清理临时状态
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        let tab2_crop = CellRect {
+            col: 0,
+            row: 1,
+            cols: 2,
+            rows: 1,
+        };
+        assert_eq!(app.crop_rect, Some(tab2_crop));
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert_eq!(app.mode, Mode::Crop);
+        assert!(app.crop_anchor.is_some());
+        press(&mut app, &mut cast, KeyCodeLike::CtrlP);
+        assert_eq!(app.tab_index(), 0);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.crop_anchor, None);
+        assert_eq!(app.crop_cursor, (0, 0));
+        assert_eq!(app.crop_rect, Some(tab1_crop));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert_eq!(app.crop_rect, Some(tab2_crop));
+
+        // CtrlT 新建 scratch tab: crop 为 None,临时状态清空
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlT);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.crop_anchor, None);
+        assert_eq!(app.crop_cursor, (0, 0));
+
+        // :e 打开新文档为新 tab 且 crop None;再 :e 旧路径切回保留原 crop
+        let new_path = dir.join("new.cast");
+        run_command(&mut app, &mut cast, &format!("e {}", new_path.display()));
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.mode, Mode::Normal);
+        let current_tab = app.tab_index();
+        let old_path = dir.join("one.cast");
+        run_command(&mut app, &mut cast, &format!("e {}", old_path.display()));
+        assert_eq!(app.tab_index(), 0);
+        assert_eq!(app.crop_rect, Some(tab1_crop));
+        assert_ne!(app.tab_index(), current_tab);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crop_changes_do_not_affect_document_state_or_dirty() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        let events = cast.events.clone();
+        let header = cast.header.clone();
+        let gaps = app.gaps.clone();
+        let undo_len = app.undo_stack.len();
+        let redo_len = app.redo_stack.len();
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert!(app.crop_rect.is_some());
+        assert!(!app.dirty);
+        assert_eq!(cast.events, events);
+        assert_eq!(cast.header.raw, header.raw);
+        assert_eq!(app.gaps, gaps);
+        assert_eq!(app.undo_stack.len(), undo_len);
+        assert_eq!(app.redo_stack.len(), redo_len);
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('x'));
+        assert_eq!(app.crop_rect, None);
+        assert!(!app.dirty);
+        assert_eq!(cast.events, events);
+        assert_eq!(app.undo_stack.len(), undo_len);
+        assert_eq!(app.redo_stack.len(), redo_len);
+    }
+
+    #[test]
+    fn crop_applies_to_tui_frame_and_video_export_dimensions() {
+        let dir = temp_path("crop_exports");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = crop_cast();
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        let rect = CellRect {
+            col: 1,
+            row: 0,
+            cols: 3,
+            rows: 2,
+        };
+        app.crop_rect = Some(rect);
+
+        let options =
+            crate::media::build_render_options(None, &cast.header, None, None, None).unwrap();
+        let renderer = vt_render::Renderer::new(options).unwrap();
+        let full_size = renderer.frame_size(cast.header.cols as usize, cast.header.rows as usize);
+        let pixels = crate::media::crop::cell_rect_pixels(
+            rect,
+            renderer.cell_size(),
+            renderer.options().padding_px,
+            full_size.0,
+            full_size.1,
+        )
+        .unwrap();
+        let expected = (pixels.width(), pixels.height());
+
+        // Normal E quick export 当前帧 PNG 使用 crop 尺寸
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        wait_export(&mut app);
+        let quick_path = dir.join("demo-0.000s.png");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(format!("exported {}", quick_path.display()).as_str())
+        );
+        let img = image::open(&quick_path).unwrap();
+        assert_eq!(img.dimensions(), expected);
+
+        // :export-frame 同样使用 crop
+        let frame_path = dir.join("colon.png");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame {}", frame_path.display()),
+        );
+        wait_export(&mut app);
+        let img = image::open(&frame_path).unwrap();
+        assert_eq!(img.dimensions(), expected);
+
+        // :export-video 用 GIF 实际编码裁剪尺寸
+        let gif_path = dir.join("colon.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", gif_path.display()),
+        );
+        wait_export(&mut app);
+        let bytes = std::fs::read(&gif_path).unwrap();
+        let gif_w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let gif_h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        assert_eq!((gif_w, gif_h), expected);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(format!("exported {}", gif_path.display()).as_str())
+        );
+        assert!(!app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crop_is_allowed_during_readonly_export_and_affects_only_new_tasks() {
+        let dir = temp_path("crop_readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        app.crop_rect = Some(CellRect {
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 1,
+        });
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert!(app.read_only);
+        let task_output = app.export_task.as_ref().unwrap().output.clone();
+        assert_eq!(task_output, dir.join("demo-0.000s-1h.mp4"));
+
+        // 退出 Visual 回到 Normal 后,只读期间进入 Crop
+        press(&mut app, &mut cast, KeyCodeLike::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        // 只读期间进入 Crop 并确认/清除都允许,不改 dirty/undo
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        assert_eq!(app.mode, Mode::Crop);
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('j'));
+        press(&mut app, &mut cast, KeyCodeLike::Enter);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 1,
+                row: 0,
+                cols: 2,
+                rows: 2
+            })
+        );
+        assert!(!app.dirty);
+        assert!(app.undo_stack.is_empty());
+
+        // 运行中的任务保持原输出路径;新导出仍被拒绝
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.message.as_deref(), Some("export already running"));
+        assert_eq!(
+            app.export_task.as_ref().map(|task| task.output.clone()),
+            Some(task_output)
+        );
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('x'));
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.status_message.as_deref(), Some("crop cleared"));
+
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        assert_eq!(app.status_message.as_deref(), Some("export cancelled"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

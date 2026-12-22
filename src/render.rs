@@ -1,4 +1,5 @@
 use crate::complete::PopupLine;
+use crate::media::crop::{CellRect, CropOverlay};
 use crate::prompt::format_prompt_line;
 use crate::search;
 use avt::{Color, Pen, Vt};
@@ -9,7 +10,7 @@ use crossterm::terminal::{Clear, ClearType};
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GridCell {
     ch: char,
     // width 为 0 表示宽字符尾格,只参与 diff 不实际输出
@@ -42,6 +43,16 @@ struct BarSpan {
     col: usize,
     cols: usize,
     kind: BarCell,
+}
+
+pub(crate) fn canvas_rows_for_layout(host_rows: usize, hud_active: bool) -> usize {
+    if hud_active && host_rows >= 4 {
+        host_rows - 3
+    } else if host_rows >= 3 {
+        host_rows - 2
+    } else {
+        host_rows.saturating_sub(1)
+    }
 }
 
 struct Layout {
@@ -132,6 +143,7 @@ impl Renderer {
             highlight,
             None,
             None,
+            CropOverlay::default(),
         )
     }
 
@@ -159,6 +171,7 @@ impl Renderer {
         highlight: Option<&str>,
         speed_label: Option<&str>,
         hud: Option<&str>,
+        crop: CropOverlay,
     ) -> std::io::Result<()> {
         let (vt_cols, vt_rows) = vt.size();
         let hud_active = hud.is_some() && host_rows >= 4;
@@ -250,6 +263,16 @@ impl Renderer {
             }
         }
 
+        // 裁剪框叠加层只改当前 UI 网格,不修改录制帧状态
+        apply_crop_overlay(
+            &mut new_grid,
+            canvas_cols,
+            canvas_rows,
+            fill_cols,
+            fill_rows,
+            crop,
+        );
+
         // 浮层最后合成,不修改录制帧状态;关闭后 grid diff 会恢复底层内容
         let mut popup_range: Option<(usize, usize)> = None;
         if let Some(lines) = popup {
@@ -334,11 +357,14 @@ impl Renderer {
         self.prev_grid = new_grid;
 
         // 底栏固定占用宿主最后一行
+        let crop_info = crop_footer(crop);
         let bottom = match (command, search, visual, message, status) {
             (Some(cmd), _, _, _, _) => format_prompt_line(':', cmd, host_cols),
             (None, Some(query), _, _, _) => format_prompt_line('/', query, host_cols),
             (None, None, _, Some(msg), _) => format_message_line(msg, host_cols),
-            (None, None, _, None, Some(status)) => format_status_line(status, host_cols),
+            (None, None, _, None, Some(status)) => {
+                format_status_line_with_extra(status, host_cols, crop_info.as_deref())
+            }
             (None, None, Some((start_ms, end_ms, cursor_ms)), None, None) => {
                 format_visual_line_with_speed(
                     path,
@@ -351,6 +377,7 @@ impl Renderer {
                     search_info,
                     pending_count,
                     speed_label,
+                    crop_info.as_deref(),
                 )
             }
             (None, None, None, None, None) => format_bottom_line_with_speed(
@@ -362,6 +389,7 @@ impl Renderer {
                 search_info,
                 pending_count,
                 speed_label,
+                crop_info.as_deref(),
             ),
         };
         if self.prev_bottom.as_deref() != Some(bottom.as_str()) || layout_changed {
@@ -452,6 +480,118 @@ impl Renderer {
         }
 
         Ok(())
+    }
+}
+
+fn crop_footer(crop: CropOverlay) -> Option<String> {
+    let (col, row) = crop.cursor?;
+    let mut text = format!("crop ({},{})", col, row);
+    if let Some(candidate) = crop.candidate {
+        text.push_str(&format!(" {}x{}", candidate.cols, candidate.rows));
+    } else if let Some(active) = crop.active {
+        text.push_str(&format!(" active {}x{}", active.cols, active.rows));
+    }
+    Some(text)
+}
+
+fn apply_crop_overlay(
+    grid: &mut [GridCell],
+    canvas_cols: usize,
+    canvas_rows: usize,
+    clip_cols: usize,
+    clip_rows: usize,
+    crop: CropOverlay,
+) {
+    if canvas_cols == 0 || canvas_rows == 0 || clip_cols == 0 || clip_rows == 0 {
+        return;
+    }
+    if let Some(rect) = crop.active {
+        apply_crop_rect(
+            grid,
+            canvas_cols,
+            canvas_rows,
+            clip_cols,
+            clip_rows,
+            rect,
+            false,
+        );
+    }
+    if let Some(rect) = crop.candidate {
+        apply_crop_rect(
+            grid,
+            canvas_cols,
+            canvas_rows,
+            clip_cols,
+            clip_rows,
+            rect,
+            true,
+        );
+    }
+    if let Some((col, row)) = crop.cursor {
+        if col < clip_cols && row < clip_rows && col < canvas_cols && row < canvas_rows {
+            let cell = &mut grid[row * canvas_cols + col];
+            cell.pen.set_inverse();
+        }
+    }
+}
+
+fn apply_crop_rect(
+    grid: &mut [GridCell],
+    canvas_cols: usize,
+    canvas_rows: usize,
+    clip_cols: usize,
+    clip_rows: usize,
+    rect: CellRect,
+    double: bool,
+) {
+    if rect.cols == 0 || rect.rows == 0 {
+        return;
+    }
+    let col_end = rect.right().min(clip_cols).min(canvas_cols);
+    let row_end = rect.bottom().min(clip_rows).min(canvas_rows);
+    if rect.col >= col_end || rect.row >= row_end {
+        return;
+    }
+    let mut pen = Pen::default();
+    pen.set_inverse();
+    for row in rect.row..row_end {
+        for col in rect.col..col_end {
+            let ch = crop_box_char(rect, row, col, double);
+            grid[row * canvas_cols + col] = GridCell { ch, width: 1, pen };
+        }
+    }
+}
+
+fn crop_box_char(rect: CellRect, row: usize, col: usize, double: bool) -> char {
+    let top = row == rect.row;
+    let bottom = row + 1 == rect.bottom();
+    let left = col == rect.col;
+    let right = col + 1 == rect.right();
+    if rect.cols == 1 && rect.rows == 1 {
+        return if double { '╬' } else { '■' };
+    }
+    if top && left {
+        return if double { '╔' } else { '┌' };
+    }
+    if top && right {
+        return if double { '╗' } else { '┐' };
+    }
+    if bottom && left {
+        return if double { '╚' } else { '└' };
+    }
+    if bottom && right {
+        return if double { '╝' } else { '┘' };
+    }
+    if top || bottom {
+        return if double { '═' } else { '─' };
+    }
+    if left || right {
+        return if double { '║' } else { '│' };
+    }
+    if double {
+        '╬'
+    } else {
+        '┼'
     }
 }
 
@@ -738,6 +878,7 @@ fn format_bottom_line(
         search_info,
         pending_count,
         None,
+        None,
     )
 }
 
@@ -751,6 +892,7 @@ fn format_bottom_line_with_speed(
     search_info: Option<(Option<usize>, usize)>,
     pending_count: u32,
     speed_label: Option<&str>,
+    crop_info: Option<&str>,
 ) -> String {
     let path_text = display_path(path);
     let cur_ms = current_ms.min(total_ms).max(0);
@@ -762,13 +904,18 @@ fn format_bottom_line_with_speed(
         format_duration(total_ms.max(0))
     );
     raw.push_str(&speed_suffix(speed_label));
+    raw.push_str(&segment_suffix(crop_info));
     raw.push_str(&search_suffix(search_info));
     raw.push_str(&count_suffix(pending_count));
     raw.chars().take(host_cols).collect()
 }
 
 fn speed_suffix(speed_label: Option<&str>) -> String {
-    match speed_label {
+    segment_suffix(speed_label)
+}
+
+fn segment_suffix(label: Option<&str>) -> String {
+    match label {
         Some(label) if !label.is_empty() => format!("    {}", label),
         _ => String::new(),
     }
@@ -814,6 +961,7 @@ fn format_visual_line(
         search_info,
         pending_count,
         None,
+        None,
     )
 }
 
@@ -829,6 +977,7 @@ fn format_visual_line_with_speed(
     search_info: Option<(Option<usize>, usize)>,
     pending_count: u32,
     speed_label: Option<&str>,
+    crop_info: Option<&str>,
 ) -> String {
     let path_text = display_path(path);
     let start = start_ms.max(0);
@@ -846,6 +995,7 @@ fn format_visual_line_with_speed(
         format_duration(total_ms.max(0))
     );
     raw.push_str(&speed_suffix(speed_label));
+    raw.push_str(&segment_suffix(crop_info));
     raw.push_str(&search_suffix(search_info));
     raw.push_str(&count_suffix(pending_count));
     raw.chars().take(host_cols).collect()
@@ -856,8 +1006,15 @@ fn format_message_line(message: &str, host_cols: usize) -> String {
     raw.chars().take(host_cols).collect()
 }
 
+#[cfg(test)]
 fn format_status_line(status: &str, host_cols: usize) -> String {
     status.chars().take(host_cols).collect()
+}
+
+fn format_status_line_with_extra(status: &str, host_cols: usize, extra: Option<&str>) -> String {
+    let mut raw = status.to_string();
+    raw.push_str(&segment_suffix(extra));
+    raw.chars().take(host_cols).collect()
 }
 
 fn display_path(path: &Path) -> String {
@@ -1748,13 +1905,24 @@ mod tests {
                 80,
                 Some((Some(1), 3)),
                 2,
-                Some("0.5x")
+                Some("0.5x"),
+                None
             ),
             "x.cast    1s    0.000s/5.000s    0.5x    [2/3]    [2]"
         );
         // 1x 时由调用方传 None,保持原样
         assert_eq!(
-            format_bottom_line_with_speed(Path::new("x.cast"), "1s", 0, 5000, 80, None, 0, None),
+            format_bottom_line_with_speed(
+                Path::new("x.cast"),
+                "1s",
+                0,
+                5000,
+                80,
+                None,
+                0,
+                None,
+                None
+            ),
             "x.cast    1s    0.000s/5.000s"
         );
         assert_eq!(
@@ -1768,7 +1936,8 @@ mod tests {
                 100,
                 None,
                 0,
-                Some("2x")
+                Some("2x"),
+                None
             ),
             "x.cast    1s    [0.000s-1.000s] 1.000s    1.000s/5.000s    2x"
         );
@@ -1782,6 +1951,7 @@ mod tests {
             None,
             0,
             Some("0.5x"),
+            None,
         );
         assert_eq!(narrow.chars().count(), 20);
         assert_eq!(narrow, "x.cast    1s    0.00");
@@ -1814,6 +1984,7 @@ mod tests {
                 None,
                 Some("0.5x"),
                 Some(hud),
+                CropOverlay::default(),
             )
             .unwrap();
         let rendered = String::from_utf8_lossy(&out);
@@ -1850,11 +2021,252 @@ mod tests {
                 None,
                 None,
                 Some(hud),
+                CropOverlay::default(),
             )
             .unwrap();
         let rendered = String::from_utf8_lossy(&out);
         assert!(!rendered.contains(hud));
         assert_eq!(renderer.prev_hud, None);
         assert_eq!(renderer.prev_grid.len(), 40 * 1);
+    }
+
+    #[test]
+    fn crop_overlay_draws_box_cursor_footer_and_restores_underlying_cells() {
+        let mut vt = Vt::builder().size(6, 3).scrollback_limit(0).build();
+        vt.feed_str("ABCDEF\r\nGHIJKL\r\nMNOPQR");
+        let dump_before = vt.dump();
+        let mut renderer = Renderer::new();
+        let mut out = Vec::new();
+        let active = CellRect {
+            col: 2,
+            row: 1,
+            cols: 3,
+            rows: 1,
+        };
+        let candidate = CellRect {
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 2,
+        };
+        let crop = CropOverlay {
+            active: Some(active),
+            candidate: Some(candidate),
+            cursor: Some((5, 2)),
+        };
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                80,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                Some("I"),
+                None,
+                None,
+                crop,
+            )
+            .unwrap();
+        let cell = |row: usize, col: usize| renderer.prev_grid[row * 80 + col];
+        assert_eq!(cell(0, 0).ch, '╔');
+        assert!(cell(0, 0).pen.is_inverse());
+        assert_eq!(cell(0, 1).ch, '╗');
+        assert_eq!(cell(1, 0).ch, '╚');
+        assert_eq!(cell(1, 1).ch, '╝');
+        assert_eq!(cell(1, 2).ch, '┌');
+        assert_eq!(cell(1, 3).ch, '─');
+        assert_eq!(cell(1, 4).ch, '┐');
+        for col in 0..=4 {
+            assert!(cell(1, col).pen.is_inverse(), "col={}", col);
+        }
+        // 搜索高亮保留在非框线 cell,框线 cell 被框字符覆盖
+        assert_eq!(cell(0, 2).ch, 'C');
+        assert!(!cell(0, 2).pen.is_inverse());
+        // 空间光标叠加在底层字符上反显
+        assert_eq!(cell(2, 5).ch, 'R');
+        assert!(cell(2, 5).pen.is_inverse());
+        assert_eq!(cell(2, 0).ch, 'M');
+        assert!(!cell(2, 0).pen.is_inverse());
+        assert_eq!(
+            renderer.prev_bottom.as_deref().unwrap_or(""),
+            format!(
+                "{}    1s    0.000s/1.000s    crop (5,2) 2x2",
+                display_path(Path::new("x.cast"))
+            )
+        );
+        assert_eq!(vt.dump(), dump_before);
+
+        // 搜索高亮先应用,框线 cell 覆盖其字符但仍保持反显
+        out.clear();
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                80,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                Some("HI"),
+                None,
+                None,
+                CropOverlay {
+                    active: Some(CellRect {
+                        col: 3,
+                        row: 1,
+                        cols: 1,
+                        rows: 1,
+                    }),
+                    candidate: None,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        let cell = |row: usize, col: usize| renderer.prev_grid[row * 80 + col];
+        // 1x1 active 用实心方块; 搜索命中 HI 的其余 cell 保持反显
+        assert_eq!(cell(1, 3).ch, '■');
+        assert!(cell(1, 3).pen.is_inverse());
+        assert_eq!(cell(1, 0).ch, 'G');
+        assert!(!cell(1, 0).pen.is_inverse());
+        assert_eq!(cell(1, 1).ch, 'H');
+        assert!(cell(1, 1).pen.is_inverse());
+        assert_eq!(cell(1, 2).ch, 'I');
+        assert!(cell(1, 2).pen.is_inverse());
+
+        // 关闭叠加层恢复底层内容
+        out.clear();
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                80,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                CropOverlay::default(),
+            )
+            .unwrap();
+        let cell = |row: usize, col: usize| renderer.prev_grid[row * 80 + col];
+        assert_eq!(cell(0, 0).ch, 'A');
+        assert_eq!(cell(1, 2).ch, 'I');
+        assert!(!cell(1, 2).pen.is_inverse());
+        assert_eq!(cell(2, 5).ch, 'R');
+        assert!(!cell(2, 5).pen.is_inverse());
+        let restored = String::from_utf8_lossy(&out);
+        assert!(restored.contains('I'));
+        assert!(restored.contains('J'));
+
+        // 框线字符尺寸:1x1 / 单行 / 单列
+        let single = CellRect {
+            col: 0,
+            row: 0,
+            cols: 1,
+            rows: 1,
+        };
+        assert_eq!(crop_box_char(single, 0, 0, false), '■');
+        assert_eq!(crop_box_char(single, 0, 0, true), '╬');
+        let row = CellRect {
+            col: 0,
+            row: 0,
+            cols: 3,
+            rows: 1,
+        };
+        assert_eq!(
+            [
+                crop_box_char(row, 0, 0, false),
+                crop_box_char(row, 0, 1, false),
+                crop_box_char(row, 0, 2, false)
+            ],
+            ['┌', '─', '┐']
+        );
+        let col = CellRect {
+            col: 0,
+            row: 0,
+            cols: 1,
+            rows: 3,
+        };
+        assert_eq!(
+            [
+                crop_box_char(col, 0, 0, true),
+                crop_box_char(col, 1, 0, true),
+                crop_box_char(col, 2, 0, true)
+            ],
+            ['╔', '║', '╚']
+        );
+
+        // 超出可见画布的部分裁剪掉,仍显示可见边界部分
+        out.clear();
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                6,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                CropOverlay {
+                    active: Some(CellRect {
+                        col: 5,
+                        row: 2,
+                        cols: 4,
+                        rows: 3,
+                    }),
+                    candidate: None,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(renderer.prev_grid[2 * 6 + 5].ch, '┌');
+        assert_eq!(vt.dump(), dump_before);
     }
 }
