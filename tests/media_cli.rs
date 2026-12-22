@@ -433,6 +433,188 @@ fn gif_timeline_frames_delays_and_static_reuse() {
 }
 
 #[test]
+fn video_speed_cli_summary_timing_and_errors() {
+    let dir = temp_dir("speed");
+    let empty = dir.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let events = "[0, \"o\", \"AAA\"]\n[0.5, \"o\", \"BB\"]\n[1.0, \"x\", \"0\"]\n";
+    let cast = write_cast(&dir, "speed.cast", 12, 2, None, events);
+
+    let base = dir.join("base.gif");
+    let res = run_cli(
+        &[
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "--fps",
+            "10",
+            "-o",
+            base.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(value["speed"], 1.0);
+    assert_eq!(value["frames"], 10);
+    assert_eq!(value["duration_ms"], 1000);
+    assert_eq!(value["output_duration_ms"], 1000);
+    assert_eq!(value["from_ms"], 0);
+    assert_eq!(value["to_ms"], 1000);
+
+    // 显式 --speed 1 与默认 speed 1.0 输出完全一致
+    let explicit_one = dir.join("explicit-one.gif");
+    let res = run_cli(
+        &[
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "--fps",
+            "10",
+            "--speed",
+            "1",
+            "-o",
+            explicit_one.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    assert_eq!(fs::read(&base).unwrap(), fs::read(&explicit_one).unwrap());
+
+    for (speed, frames, delay_cs, output_ms) in [
+        ("2", 5u64, 50u32, 500u64),
+        ("0.5", 20, 200, 2000),
+        ("1000", 1, 10, 100),
+    ] {
+        let out = dir.join(format!("speed-{}.gif", speed.replace('.', "_")));
+        let res = run_cli(
+            &[
+                "video",
+                cast.to_str().unwrap(),
+                "--from",
+                "0",
+                "--to",
+                "1s",
+                "--fps",
+                "10",
+                "--speed",
+                speed,
+                "-o",
+                out.to_str().unwrap(),
+                "--json",
+            ],
+            Some(&empty),
+        );
+        assert_success(&res);
+        let value = stdout_json(&res);
+        assert_eq!(
+            value["speed"].as_f64().unwrap(),
+            speed.parse::<f64>().unwrap()
+        );
+        assert_eq!(value["frames"], frames);
+        assert_eq!(value["output_duration_ms"], output_ms);
+        assert_eq!(value["duration_ms"], 1000);
+        let (gif_frames, _) = decode_gif(&fs::read(&out).unwrap());
+        assert_eq!(gif_frames.len() as u64, frames);
+        let delay_sum: u32 = gif_frames.iter().map(|(d, _)| *d as u32).sum();
+        assert_eq!(delay_sum, delay_cs);
+    }
+
+    // 人类摘要包含 speed 和实际输出时长
+    let human_out = dir.join("human.gif");
+    let res = run_cli(
+        &[
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "--fps",
+            "10",
+            "--speed",
+            "2",
+            "-o",
+            human_out.to_str().unwrap(),
+        ],
+        Some(&empty),
+    );
+    assert_success(&res);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(stdout.contains("speed 2x"), "{}", stdout);
+    assert!(stdout.contains("500ms output"), "{}", stdout);
+    assert!(stdout.contains("1000ms source"), "{}", stdout);
+
+    // 参数错误在创建输出前失败
+    for (extra, needle) in [
+        (vec!["--speed", "0"], "--speed"),
+        (vec!["--speed", "-1"], "--speed"),
+        (vec!["--speed", "nan"], "--speed"),
+        (vec!["--speed", "inf"], "--speed"),
+        (vec!["--speed", "abc"], "--speed"),
+        (
+            vec!["--speed", "2", "--speed", "3"],
+            "duplicate option --speed",
+        ),
+        (vec!["--speed"], "needs a value"),
+        (vec!["--speed", "2", "--bogus"], "unknown option"),
+    ] {
+        let out = dir.join("invalid.gif");
+        let mut args = vec![
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "-o",
+            out.to_str().unwrap(),
+        ];
+        args.extend(extra.iter().copied());
+        let res = run_cli(&args, Some(&empty));
+        assert_failure(&res);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains(needle), "stderr {}", stderr);
+        assert!(!out.exists());
+    }
+
+    // 极小 speed 触发帧数上限,错误提示包含 --speed
+    let huge = dir.join("huge.gif");
+    let res = run_cli(
+        &[
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "--fps",
+            "10",
+            "--speed",
+            "0.0000001",
+            "-o",
+            huge.to_str().unwrap(),
+        ],
+        Some(&empty),
+    );
+    assert_failure(&res);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("limit"), "{}", stderr);
+    assert!(stderr.contains("--speed"), "{}", stderr);
+    assert!(!huge.exists());
+    assert_no_temp_files(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn resize_uses_fixed_video_canvas_and_actual_screenshot_size() {
     let dir = temp_dir("resize");
     let empty = dir.join("empty");
@@ -1103,6 +1285,8 @@ esac"#,
                 "0.5s",
                 "--fps",
                 "5",
+                "--speed",
+                "2",
                 "-o",
                 target.to_str().unwrap(),
                 "--ffmpeg",
@@ -1116,9 +1300,13 @@ esac"#,
         assert!(args.contains("-c:v libvpx"), "{}", args);
         assert!(!args.contains("libvpx-vp9"), "{}", args);
         assert!(args.contains("-f webm"), "{}", args);
+        assert!(args.contains("-r 5"), "{}", args);
         assert_eq!(fs::read(&target).unwrap(), b"fake-webm-data");
         let value = stdout_json(&r);
         assert_eq!(value["ffmpeg_version"], "6.1.1");
+        assert_eq!(value["frames"], 2);
+        assert_eq!(value["speed"], 2.0);
+        assert_eq!(value["output_duration_ms"], 400);
         assert_no_temp_files(&dir);
 
         let failing = write_script(

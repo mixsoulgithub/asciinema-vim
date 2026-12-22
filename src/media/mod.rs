@@ -25,6 +25,7 @@ pub struct VideoArgs {
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
     pub fps: u32,
+    pub speed: f64,
     pub theme: Option<String>,
     pub font_size_px: Option<f32>,
     pub font_families: Option<Vec<String>>,
@@ -150,6 +151,7 @@ pub fn parse_video_args(args: &[String]) -> Result<VideoArgs, String> {
         from_ms: None,
         to_ms: None,
         fps: DEFAULT_VIDEO_FPS,
+        speed: 1.0,
         theme: None,
         font_size_px: None,
         font_families: None,
@@ -160,6 +162,7 @@ pub fn parse_video_args(args: &[String]) -> Result<VideoArgs, String> {
     let mut cast: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut fps_seen = false;
+    let mut speed_seen = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -194,6 +197,15 @@ pub fn parse_video_args(args: &[String]) -> Result<VideoArgs, String> {
                     ));
                 }
                 parsed.fps = fps;
+            }
+            "--speed" => {
+                if speed_seen {
+                    return Err("duplicate option --speed".to_string());
+                }
+                let value = next_value(args, &mut i, "--speed")?;
+                speed_seen = true;
+                parsed.speed =
+                    parse_video_speed(value).map_err(|err| format!("--speed {}", err))?;
             }
             "-o" | "--output" => {
                 let value = next_value(args, &mut i, arg)?;
@@ -296,6 +308,19 @@ pub(super) fn set_string_once(
 
 pub(super) fn parse_time_value(flag: &str, value: &str) -> Result<i64, String> {
     crate::config::parse_duration_ms_nonneg(value).map_err(|e| format!("{}: {}", flag, e))
+}
+
+pub(crate) fn parse_video_speed(value: &str) -> Result<f64, String> {
+    let speed: f64 = value
+        .parse()
+        .map_err(|_| format!("must be a positive finite decimal, got {:?}", value))?;
+    if !speed.is_finite() || speed <= 0.0 {
+        return Err(format!(
+            "must be a positive finite decimal, got {:?}",
+            value
+        ));
+    }
+    Ok(speed)
 }
 
 pub(super) fn parse_positive_f32(flag: &str, value: &str) -> Result<f32, String> {
@@ -453,6 +478,38 @@ mod tests {
 
         let parsed = parse_video_args(&args(&["a.cast", "-o", "a.gif"])).unwrap();
         assert_eq!(parsed.fps, DEFAULT_VIDEO_FPS);
+        assert_eq!(parsed.speed, 1.0);
+
+        for speed in ["2.5", "0.01", "1000"] {
+            let parsed =
+                parse_video_args(&args(&["a.cast", "-o", "a.gif", "--speed", speed])).unwrap();
+            assert_eq!(parsed.speed, speed.parse::<f64>().unwrap());
+        }
+        for speed in ["0", "-1", "nan", "inf", "abc"] {
+            let err =
+                parse_video_args(&args(&["a.cast", "-o", "a.gif", "--speed", speed])).unwrap_err();
+            assert!(
+                err.contains("--speed") && err.contains("positive finite decimal"),
+                "unexpected: {}",
+                err
+            );
+        }
+        assert_eq!(
+            parse_video_args(&args(&[
+                "a.cast", "-o", "a.gif", "--speed", "2", "--speed", "3"
+            ]))
+            .unwrap_err(),
+            "duplicate option --speed"
+        );
+        assert_eq!(
+            parse_video_args(&args(&["a.cast", "-o", "a.gif", "--speed"])).unwrap_err(),
+            "--speed needs a value"
+        );
+        assert!(
+            parse_video_args(&args(&["a.cast", "-o", "a.gif", "--speed", "2", "--bogus"]))
+                .unwrap_err()
+                .contains("unknown option")
+        );
 
         for fps in ["0", "61", "x"] {
             let err =

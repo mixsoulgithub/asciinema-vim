@@ -106,6 +106,9 @@ struct ExportTask {
     progress: Arc<Mutex<(usize, usize)>>,
     kind: ExportKind,
     output: PathBuf,
+    // 视频任务在启动时的速度快照,测试可见
+    #[allow(dead_code)]
+    speed: Option<f64>,
 }
 
 pub struct App {
@@ -351,6 +354,7 @@ impl App {
         &mut self,
         cast: &Cast,
         output: PathBuf,
+        speed: f64,
         visual: Option<(i64, i64, i64)>,
     ) {
         if self.export_task.is_some() || self.read_only {
@@ -359,6 +363,13 @@ impl App {
         }
         if let Err(err) = crate::media::video::video_format(&output) {
             self.message = Some(err);
+            return;
+        }
+        if !speed.is_finite() || speed <= 0.0 {
+            self.message = Some(format!(
+                "invalid export speed: must be a positive finite decimal, got {}",
+                speed
+            ));
             return;
         }
         let (from, to) = match visual {
@@ -374,10 +385,6 @@ impl App {
             return;
         }
         let fps = crate::media::DEFAULT_VIDEO_FPS;
-        if let Err(err) = crate::media::video::frame_times_ms(from, to, fps) {
-            self.message = Some(err);
-            return;
-        }
         let options = match crate::media::build_render_options(None, &cast.header, None, None, None)
         {
             Ok(options) => options,
@@ -387,6 +394,7 @@ impl App {
             }
         };
         let cast_snapshot = cast.clone();
+        let speed_snapshot = speed;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new((0usize, 0usize)));
         let cancel_clone = Arc::clone(&cancel);
@@ -406,6 +414,7 @@ impl App {
                     from,
                     to,
                     fps,
+                    speed_snapshot,
                     &output_clone,
                     options,
                     None,
@@ -422,6 +431,7 @@ impl App {
                     progress,
                     kind: ExportKind::Video,
                     output,
+                    speed: Some(speed),
                 });
                 self.read_only = true;
             }
@@ -489,6 +499,7 @@ impl App {
                     progress,
                     kind: ExportKind::Frame,
                     output,
+                    speed: None,
                 });
                 self.read_only = true;
             }
@@ -510,7 +521,12 @@ impl App {
                 self.message = Some("no file path".to_string());
                 return;
             };
-            self.start_export_video(cast, output, Some((from, to, self.cursor_ms)));
+            self.start_export_video(
+                cast,
+                output,
+                self.playback_speed,
+                Some((from, to, self.cursor_ms)),
+            );
         } else {
             let Some(output) = quick_export_frame_path(&cast.path, self.current_ms) else {
                 self.message = Some("no file path".to_string());
@@ -1598,10 +1614,11 @@ impl App {
                 }
                 match name {
                     "export-video" => {
-                        if args.len() != 1 {
-                            self.message = Some("invalid arguments".to_string());
-                        } else {
-                            self.start_export_video(cast, expand_tilde(args[0]), visual_selection);
+                        match parse_export_video_args(&args, self.playback_speed) {
+                            Ok((path, speed)) => {
+                                self.start_export_video(cast, path, speed, visual_selection);
+                            }
+                            Err(err) => self.message = Some(err),
                         }
                         return Ok(Action::Continue);
                     }
@@ -1868,6 +1885,40 @@ fn quick_export_video_path(cast_path: &Path, from_ms: i64, to_ms: i64) -> Option
         crate::render::format_duration(to_ms)
     ));
     Some(parent.join(name))
+}
+
+fn parse_export_video_args(args: &[&str], default_speed: f64) -> Result<(PathBuf, f64), String> {
+    let mut path: Option<&str> = None;
+    let mut speed: Option<f64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--speed" => {
+                if speed.is_some() {
+                    return Err("invalid arguments".to_string());
+                }
+                let Some(value) = args.get(i + 1) else {
+                    return Err("invalid arguments".to_string());
+                };
+                let parsed = crate::media::parse_video_speed(value)
+                    .map_err(|err| format!("invalid export speed: {}", err))?;
+                speed = Some(parsed);
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err("invalid arguments".to_string());
+            }
+            arg => {
+                if path.is_some() {
+                    return Err("invalid arguments".to_string());
+                }
+                path = Some(arg);
+                i += 1;
+            }
+        }
+    }
+    let path = path.ok_or_else(|| "invalid arguments".to_string())?;
+    Ok((expand_tilde(path), speed.unwrap_or(default_speed)))
 }
 
 fn tab_name(cast: &Cast) -> String {
@@ -2189,6 +2240,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("export task did not finish in time");
+    }
+
+    fn decode_gif_frames(path: &Path) -> Vec<(u16, Vec<u8>)> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options.read_info(std::io::Cursor::new(bytes)).unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = decoder.read_next_frame().unwrap() {
+            frames.push((frame.delay, frame.buffer.to_vec()));
+        }
+        frames
     }
 
     #[test]
@@ -5080,6 +5143,224 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_video_command_speed_parsing_and_errors() {
+        let dir = temp_path("export_speed_args");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        app.set_playback_speed(2.0, Instant::now());
+        let events = cast.events.clone();
+        let gaps = app.gaps.clone();
+        let undo_len = app.undo_stack.len();
+        let current = app.current_ms;
+        let crop = app.crop_rect;
+        let dirty = app.dirty;
+        let out = dir.join("out.gif");
+
+        assert_eq!(
+            parse_export_video_args(&["--speed", "1", "clip.mp4"], 4.0).unwrap(),
+            (PathBuf::from("clip.mp4"), 1.0)
+        );
+        assert_eq!(
+            parse_export_video_args(&["clip.mp4", "--speed", "1"], 4.0).unwrap(),
+            (PathBuf::from("clip.mp4"), 1.0)
+        );
+        assert_eq!(
+            parse_export_video_args(&["clip.mp4"], 4.0).unwrap(),
+            (PathBuf::from("clip.mp4"), 4.0)
+        );
+
+        for (cmd, needle) in [
+            ("export-video".to_string(), "invalid arguments"),
+            ("export-video --speed".to_string(), "invalid arguments"),
+            (
+                format!("export-video --speed 2 --speed 3 {}", out.display()),
+                "invalid arguments",
+            ),
+            (
+                format!("export-video --bogus {}", out.display()),
+                "invalid arguments",
+            ),
+            (
+                format!("export-video {} extra.gif", out.display()),
+                "invalid arguments",
+            ),
+            (
+                format!("export-video --speed 0 {}", out.display()),
+                "invalid export speed",
+            ),
+            (
+                format!("export-video --speed -1 {}", out.display()),
+                "invalid export speed",
+            ),
+            (
+                format!("export-video --speed nan {}", out.display()),
+                "invalid export speed",
+            ),
+            (
+                format!("export-video --speed inf {}", out.display()),
+                "invalid export speed",
+            ),
+            (
+                format!("export-video --speed abc {}", out.display()),
+                "invalid export speed",
+            ),
+        ] {
+            run_command(&mut app, &mut cast, &cmd);
+            assert!(
+                app.message.as_deref().unwrap_or("").contains(needle),
+                "cmd {} message {:?}",
+                cmd,
+                app.message
+            );
+            assert!(!app.read_only);
+            assert!(app.export_task.is_none());
+            assert!(matches!(app.mode, Mode::Normal));
+            assert_eq!(app.current_ms, current);
+            assert_eq!(app.crop_rect, crop);
+            assert_eq!(app.dirty, dirty);
+            assert_eq!(cast.events, events);
+            assert_eq!(app.gaps, gaps);
+            assert_eq!(app.undo_stack.len(), undo_len);
+            assert!(!out.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_video_speed_defaults_to_playback_speed_and_gif_output() {
+        let dir = temp_path("export_speed_gif");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = timeline_cast();
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        app.set_playback_speed(4.0, Instant::now());
+
+        let out4 = dir.join("out4.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", out4.display()),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().speed, Some(4.0));
+        wait_export(&mut app);
+        let frames4 = decode_gif_frames(&out4);
+        assert_eq!(frames4.len(), 8);
+        let delay4: u32 = frames4.iter().map(|(d, _)| *d as u32).sum();
+        assert_eq!(delay4, 53);
+
+        // 显式 --speed 1 在播放倍速 4x 时覆盖为正常速度
+        let out1 = dir.join("out1.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video --speed 1 {}", out1.display()),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().speed, Some(1.0));
+        wait_export(&mut app);
+        let frames1 = decode_gif_frames(&out1);
+        assert_eq!(frames1.len(), 30);
+        let delay1: u32 = frames1.iter().map(|(d, _)| *d as u32).sum();
+        assert_eq!(delay1, 200);
+
+        // --speed 在 path 后也接受
+        let out2 = dir.join("out2.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {} --speed 2", out2.display()),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().speed, Some(2.0));
+        wait_export(&mut app);
+        let frames2 = decode_gif_frames(&out2);
+        assert_eq!(frames2.len(), 15);
+        let delay2: u32 = frames2.iter().map(|(d, _)| *d as u32).sum();
+        assert_eq!(delay2, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_speed_snapshot_is_fixed_for_running_export() {
+        let dir = temp_path("export_speed_snapshot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        app.set_playback_speed(4.0, Instant::now());
+
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('w'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert!(app.read_only);
+        let task = app.export_task.as_ref().unwrap();
+        assert_eq!(task.kind, ExportKind::Video);
+        assert_eq!(task.speed, Some(4.0));
+
+        // 只读期间允许改播放倍速,但不影响当前任务快照
+        run_command(&mut app, &mut cast, "speed 0.5");
+        assert!((app.playback_speed - 0.5).abs() < 1e-12);
+        assert_eq!(app.export_task.as_ref().unwrap().speed, Some(4.0));
+        assert!(app.read_only);
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_quick_export_and_export_frame_ignore_playback_speed() {
+        let dir = temp_path("export_frame_speed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = timeline_cast();
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        app.set_playback_speed(4.0, Instant::now());
+        press(&mut app, &mut cast, KeyCodeLike::Char('E'));
+        assert_eq!(app.export_task.as_ref().unwrap().kind, ExportKind::Frame);
+        assert_eq!(app.export_task.as_ref().unwrap().speed, None);
+        wait_export(&mut app);
+        assert!(dir.join("demo-0.000s.png").exists());
+
+        let out = dir.join("frame.png");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame {}", out.display()),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().kind, ExportKind::Frame);
+        assert_eq!(app.export_task.as_ref().unwrap().speed, None);
+        wait_export(&mut app);
+        assert!(out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_video_speed_frame_limit_fails_in_worker() {
+        let dir = temp_path("export_speed_limit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = timeline_cast();
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        let out = dir.join("huge.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video --speed 0.0000001 {}", out.display()),
+        );
+        assert!(app.read_only);
+        assert!(app.export_task.is_some());
+        wait_export(&mut app);
+        assert!(!app.read_only);
+        let msg = app.message.clone().unwrap_or_default();
+        assert!(msg.contains("export failed:"), "{}", msg);
+        assert!(msg.contains("limit"), "{}", msg);
+        assert!(msg.contains("--speed"), "{}", msg);
+        assert!(!out.exists());
+        assert!(!app.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

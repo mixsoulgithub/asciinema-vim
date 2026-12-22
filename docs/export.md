@@ -13,7 +13,7 @@ asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp>
     [--line-height <n>] [--json]
 
 asciinema-vim video <cast> -o <out.mp4|webm|gif>
-    [--from <time>] [--to <time>] [--fps <n>]
+    [--from <time>] [--to <time>] [--fps <n>] [--speed <factor>]
     [--theme <name>] [--font-size <px>] [--font-family <list>]
     [--line-height <n>] [--ffmpeg <path>] [--json]
 
@@ -32,6 +32,7 @@ Examples:
 asciinema-vim screenshot demo.cast --at 11.123 -o frame.png
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.mp4
 asciinema-vim video demo.cast --from 5 --to 15 -o clip.gif
+asciinema-vim video demo.cast --from 5 --to 15 --speed 2 -o fast.mp4
 asciinema-vim sheet demo.cast --every 1s --cols 4 -o sheet.png
 asciinema-vim sheet demo.cast --at 0,1,2.5 --cols 2 --no-label -o sheet.webp
 asciinema-vim doctor --json
@@ -45,10 +46,10 @@ Time arguments use the same decimal and composite duration parser as the rest of
 
 - `screenshot --at` defaults to `0` and is clamped to `[0, total_ms]`.
 - `video --from` defaults to `0`; `--to` defaults to the recording total (`total_ms`). Both must satisfy `0 <= from < to <= total_ms`; invalid ranges are errors.
-- Video is sampled on the original timeline at fixed 1x; idle time is not compressed and no variable speed is applied.
+- `video --speed <factor>` re-samples the source timeline directly; output fps stays `--fps`, the source range `[from, to]` is unchanged, and no idle compression or ffmpeg `setpts`/external filter is used. `--speed` defaults to `1.0` and accepts any positive finite decimal; `0`, negative values, `NaN`, `inf`/`-inf`, non-numeric values, and missing values are errors.
 - `--fps` defaults to `15` and accepts integers `1..=60`.
-- For a range `[from, to]`, the number of frames is `N = ceil((to - from) * fps / 1000)` (at least one frame for a positive range). Frame `k` (`0 <= k < N`) is rendered at `from + floor(k * 1000 / fps)` milliseconds, so the first frame is `from`, the last sample is strictly before `to`, and events with `t_ms <= sample_time` are applied before rendering (`Frame(t)` semantics match the editor). Output duration is `N / fps`.
-- A very large export that would exceed 10,000,000 frames is rejected with an error; use `--from`/`--to` to select a shorter range.
+- For a range `[from, to]`, the number of frames is `N = max(1, ceil((to - from) * fps / (1000 * speed)))` (with `speed = 1.0` this is `ceil((to - from) * fps / 1000)`). Frame `k` (`0 <= k < N`) samples source time `t_k = from + floor(k * 1000 * speed / fps)` milliseconds, saturated and clamped to `to_ms`; sample times are monotonic non-decreasing and events with `t_ms <= t_k` are applied before rendering (`Frame(t)` semantics match the editor). With `speed > 1` skipped source times are not rendered; with `speed < 1` repeated source states reuse the static-frame cache while still emitting each sample. Output duration is `N / fps` seconds, normally within one output frame of `(to - from) / (1000 * speed)`.
+- GIF frame delays still use cumulative rounding for `N / fps`; MP4/WebM rawvideo input remains `--fps`. A very large export that would exceed 10,000,000 frames is rejected with an error; use `--from`/`--to` to select a shorter range or increase `--speed`.
 - `sheet --at` accepts decimal seconds (repeated and/or comma-separated) with the same parsing and clamping to `[0, total_ms]` as `dump --at`; tiles are emitted in the given order.
 - `sheet --every <dur>` accepts composite durations (`d`/`h`/`m`/`s`/`ms` and decimal seconds). `--from` defaults to `0`, `--to` defaults to the recording total, and the range must satisfy `0 <= from < to <= total_ms`. Sample times are `from + k * every` for `k = 0, 1, ...` while `t <= to`; if `to` is not on a sample point, a final frame is taken at `to`.
 - `--at` and `--every` are mutually exclusive and exactly one is required.
@@ -87,10 +88,10 @@ Screenshot summary fields:
 Video summary fields:
 
 ```json
-{"output":"clip.mp4","format":"mp4","width":784,"height":416,"from_ms":5000,"to_ms":15000,"duration_ms":10000,"fps":15,"frames":150,"ffmpeg_version":"8.0.1"}
+{"output":"clip.mp4","format":"mp4","width":784,"height":416,"from_ms":5000,"to_ms":15000,"duration_ms":10000,"fps":15,"speed":1.0,"frames":150,"output_duration_ms":10000,"ffmpeg_version":"8.0.1"}
 ```
 
-`ffmpeg_version` is the parsed version string for MP4/WebM and `null` for GIF. Format names are canonical `png`, `jpg`, `webp`, `gif`, `mp4`, `webm` (a `.jpeg` path reports `jpg`).
+`from_ms`/`to_ms`/`duration_ms` describe the source time range (`duration_ms = to_ms - from_ms`) and are not scaled by `--speed`; `speed` is the export factor (`1.0` by default) and is always present. `frames / fps` is the actual output duration, and `output_duration_ms` is `frames * 1000 / fps` rounded to the nearest millisecond. `ffmpeg_version` is the parsed version string for MP4/WebM and `null` for GIF. The human-readable summary also reports speed and output duration. Format names are canonical `png`, `jpg`, `webp`, `gif`, `mp4`, `webm` (a `.jpeg` path reports `jpg`).
 
 Sheet summary fields:
 
@@ -125,6 +126,8 @@ The app-layer adapter (`src/media/avt_adapter.rs`) maps the visible `avt::Vt` sc
 
 - `screenshot` renders the Vt size at the target time.
 - `video` fixes the canvas to the Vt size of the frame at `from`. If a later resize makes the Vt larger, frames are cropped to the top-left of the fixed canvas; if smaller, the remaining area is filled with default blank cells. Output width and height therefore stay constant for the whole video, which ffmpeg requires. Use separate exports around a resize if the new size should be exported at full size. MP4 and WebM use `yuv420p`, which requires even width and height; when the rendered size is odd, one pixel of terminal background color is padded on the right and/or bottom and the reported output dimensions match the encoded video. GIF keeps the rendered size unchanged.
+
+Interactive video exports snapshot speed at task start as well, just like crop. Visual `E` and `:export-video` without `--speed` use the playback speed at launch; `:export-video --speed <factor>` overrides it explicitly, and `--speed`/path order is arbitrary. Changing playback speed while a task runs affects only future exports. Normal `E` and `:export-frame` never apply speed. Crop and speed combine independently: source sample times are computed first from speed, then each rendered frame is cropped to the active rectangle; output dimensions remain the crop pixel size and frame count/timing follow speed.
 
 ## GIF encoding
 
