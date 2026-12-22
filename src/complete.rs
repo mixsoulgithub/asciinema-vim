@@ -215,6 +215,37 @@ pub fn complete_command(buffer: &str, config: &Config) -> Completion {
                 }
             }
         }
+    } else if tokens[0] == "export-video" || tokens[0] == "export-frame" {
+        if let Some(spec) = verbs::lookup_colon(tokens[0]) {
+            hint = Some(format!("{}  {}", spec.usage, spec.summary));
+        }
+        if current.starts_with('-') {
+            let options: &[(&str, &str)] = if tokens[0] == "export-video" {
+                &[
+                    ("--speed", "<factor>  Export speed override"),
+                    ("--crop", "<col,row,cols,rows>  Export crop override"),
+                ]
+            } else {
+                &[("--crop", "<col,row,cols,rows>  Export crop override")]
+            };
+            append_space = true;
+            for &(flag, detail) in options {
+                if !flag.starts_with(current)
+                    || tokens.iter().skip(1).any(|token| *token == flag)
+                {
+                    continue;
+                }
+                let (usage, summary) = detail.split_once("  ").unwrap_or((detail, ""));
+                candidates.push(Candidate {
+                    value: flag.to_string(),
+                    canonical: flag.to_string(),
+                    kind: CandidateKind::Value,
+                    usage: usage.to_string(),
+                    summary: summary.to_string(),
+                    detail: format!("{} {}", flag, detail),
+                });
+            }
+        }
     } else if let Some(spec) = verbs::lookup_colon(tokens[0]) {
         if spec.id != VerbId::Set {
             hint = Some(format!("{}  {}", spec.usage, spec.summary));
@@ -453,6 +484,7 @@ mod tests {
                 "seek-back",
                 "search-next",
                 "search-prev",
+                "seek",
                 "set"
             ]
         );
@@ -461,6 +493,64 @@ mod tests {
         assert!(filtered.append_space);
         let speed = complete_command("sp", &config);
         assert_eq!(values(&speed), vec!["speed"]);
+    }
+
+    #[test]
+    fn new_colon_commands_and_export_options_have_candidates_and_hints() {
+        let config = Config::default();
+        let all_completion = complete_command("", &config);
+        let all = values(&all_completion);
+        for name in [
+            "crop",
+            "seek",
+            "delete",
+            "cut",
+            "export-video",
+            "export-frame",
+            "export-cancel",
+        ] {
+            assert!(all.contains(&name), "missing {}", name);
+        }
+        assert_eq!(values(&complete_command("cr", &config)), vec!["crop"]);
+        assert_eq!(values(&complete_command("de", &config)), vec!["delete"]);
+        assert_eq!(values(&complete_command("cu", &config)), vec!["cut"]);
+        assert_eq!(
+            values(&complete_command("export-", &config)),
+            vec!["export-video", "export-frame", "export-cancel"]
+        );
+        for buffer in [
+            "crop ",
+            "crop 1,2,3,4",
+            "seek ",
+            "delete ",
+            "cut ",
+            "export-frame ",
+            "export-video ",
+        ] {
+            let completion = complete_command(buffer, &config);
+            assert!(
+                completion.hint.is_some(),
+                "missing hint for {}",
+                buffer
+            );
+        }
+        let video_opts = complete_command("export-video --", &config);
+        assert_eq!(values(&video_opts), vec!["--speed", "--crop"]);
+        assert!(video_opts.hint.as_deref().unwrap().contains("--crop"));
+        assert!(video_opts.hint.as_deref().unwrap().contains("--speed"));
+        assert!(complete_command("export-video --cr", &config)
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("--crop"));
+        assert_eq!(
+            values(&complete_command("export-frame --", &config)),
+            vec!["--crop"]
+        );
+        assert_eq!(
+            values(&complete_command("export-video --speed 2 --", &config)),
+            vec!["--crop"]
+        );
     }
 
     #[test]

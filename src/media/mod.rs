@@ -5,6 +5,7 @@ pub mod sheet;
 pub mod tools;
 pub mod video;
 
+use crop::CellRect;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +13,7 @@ pub struct ScreenshotArgs {
     pub cast: PathBuf,
     pub at_ms: Option<i64>,
     pub output: PathBuf,
+    pub crop: Option<CellRect>,
     pub theme: Option<String>,
     pub font_size_px: Option<f32>,
     pub font_families: Option<Vec<String>>,
@@ -27,6 +29,7 @@ pub struct VideoArgs {
     pub to_ms: Option<i64>,
     pub fps: u32,
     pub speed: f64,
+    pub crop: Option<CellRect>,
     pub theme: Option<String>,
     pub font_size_px: Option<f32>,
     pub font_families: Option<Vec<String>>,
@@ -74,6 +77,7 @@ pub fn parse_screenshot_args(args: &[String]) -> Result<ScreenshotArgs, String> 
         cast: PathBuf::new(),
         at_ms: None,
         output: PathBuf::new(),
+        crop: None,
         theme: None,
         font_size_px: None,
         font_families: None,
@@ -99,6 +103,13 @@ pub fn parse_screenshot_args(args: &[String]) -> Result<ScreenshotArgs, String> 
                     return Err("duplicate option -o".to_string());
                 }
                 output = Some(PathBuf::from(value));
+            }
+            "--crop" => {
+                if parsed.crop.is_some() {
+                    return Err("duplicate option --crop".to_string());
+                }
+                let value = next_value(args, &mut i, "--crop")?;
+                parsed.crop = Some(parse_cli_crop(value)?);
             }
             "--theme" => {
                 let value = next_value(args, &mut i, "--theme")?;
@@ -153,6 +164,7 @@ pub fn parse_video_args(args: &[String]) -> Result<VideoArgs, String> {
         to_ms: None,
         fps: DEFAULT_VIDEO_FPS,
         speed: 1.0,
+        crop: None,
         theme: None,
         font_size_px: None,
         font_families: None,
@@ -214,6 +226,13 @@ pub fn parse_video_args(args: &[String]) -> Result<VideoArgs, String> {
                     return Err("duplicate option -o".to_string());
                 }
                 output = Some(PathBuf::from(value));
+            }
+            "--crop" => {
+                if parsed.crop.is_some() {
+                    return Err("duplicate option --crop".to_string());
+                }
+                let value = next_value(args, &mut i, "--crop")?;
+                parsed.crop = Some(parse_cli_crop(value)?);
             }
             "--theme" => {
                 let value = next_value(args, &mut i, "--theme")?;
@@ -309,6 +328,22 @@ pub(super) fn set_string_once(
 
 pub(super) fn parse_time_value(flag: &str, value: &str) -> Result<i64, String> {
     crate::config::parse_duration_ms_nonneg(value).map_err(|e| format!("{}: {}", flag, e))
+}
+
+pub(crate) fn parse_cli_crop(value: &str) -> Result<CellRect, String> {
+    crop::parse_crop_spec(value).map_err(|err| format!("--{}", err))
+}
+
+pub(crate) fn crop_json(crop: Option<CellRect>) -> serde_json::Value {
+    match crop {
+        Some(rect) => serde_json::json!({
+            "col": rect.col,
+            "row": rect.row,
+            "cols": rect.cols,
+            "rows": rect.rows,
+        }),
+        None => serde_json::Value::Null,
+    }
 }
 
 pub(crate) fn parse_video_speed(value: &str) -> Result<f64, String> {
@@ -521,6 +556,75 @@ mod tests {
             .unwrap_err()
             .contains("unsupported"));
         assert!(parse_video_args(&args(&["a.cast", "-o", "a.gif", "--from", "0.5s"])).is_ok());
+    }
+
+    #[test]
+    fn cli_crop_option_defaults_parses_and_rejects_errors() {
+        let expected = CellRect {
+            col: 1,
+            row: 2,
+            cols: 3,
+            rows: 4,
+        };
+        let shot = parse_screenshot_args(&args(&[
+            "a.cast",
+            "--crop",
+            "1,2,3,4",
+            "-o",
+            "a.png",
+            "--theme",
+            "default",
+        ]))
+        .unwrap();
+        assert_eq!(shot.crop, Some(expected));
+        let video = parse_video_args(&args(&[
+            "a.cast", "-o", "a.gif", "--speed", "2", "--crop", "1,2,3,4",
+        ]))
+        .unwrap();
+        assert_eq!(video.crop, Some(expected));
+        assert_eq!(video.speed, 2.0);
+        let sheet = super::sheet::parse_sheet_args(&args(&[
+            "a.cast", "--at", "0", "-o", "a.png", "--crop", "1,2,3,4",
+        ]))
+        .unwrap();
+        assert_eq!(sheet.crop, Some(expected));
+
+        assert_eq!(
+            parse_screenshot_args(&args(&["a.cast", "-o", "a.png"])).unwrap().crop,
+            None
+        );
+        assert_eq!(
+            parse_video_args(&args(&["a.cast", "-o", "a.gif"])).unwrap().crop,
+            None
+        );
+
+        let err = parse_screenshot_args(&args(&[
+            "a.cast",
+            "-o",
+            "a.png",
+            "--crop",
+            "1,2,0,4",
+        ]))
+        .unwrap_err();
+        assert!(err.starts_with("--crop must be"), "{}", err);
+        assert!(err.contains("\"1,2,0,4\""), "{}", err);
+        assert_eq!(
+            parse_video_args(&args(&[
+                "a.cast", "-o", "a.gif", "--crop", "1,2,3,4", "--crop", "1,2,3,4"
+            ]))
+            .unwrap_err(),
+            "duplicate option --crop"
+        );
+        assert_eq!(
+            super::sheet::parse_sheet_args(&args(&[
+                "a.cast", "--at", "0", "-o", "a.png", "--crop"
+            ]))
+            .unwrap_err(),
+            "--crop needs a value"
+        );
+        assert!(parse_video_args(&args(&["a.cast", "-o", "a.gif", "--crop", "bad"]))
+            .unwrap_err()
+            .starts_with("--crop must be"));
     }
 
     #[test]

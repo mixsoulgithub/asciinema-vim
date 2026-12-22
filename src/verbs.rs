@@ -32,6 +32,13 @@ pub enum VerbId {
     Write,
     Quit,
     WriteQuit,
+    Crop,
+    Seek,
+    DeleteRange,
+    CutRange,
+    ExportVideo,
+    ExportFrame,
+    ExportCancel,
     Set,
 }
 
@@ -415,6 +422,83 @@ pub const VERBS: &[VerbSpec] = &[
         summary: "Save and quit",
     },
     VerbSpec {
+        id: VerbId::Crop,
+        name: "crop",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "crop [col,row,cols,rows|clear]",
+        summary: "Query, set, or clear the active crop",
+    },
+    VerbSpec {
+        id: VerbId::Seek,
+        name: "seek",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "seek <time>",
+        summary: "Seek and pause at an absolute time",
+    },
+    VerbSpec {
+        id: VerbId::DeleteRange,
+        name: "delete",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "delete <from> <to>",
+        summary: "Delete a time range leaving a blank gap",
+    },
+    VerbSpec {
+        id: VerbId::CutRange,
+        name: "cut",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "cut <from> <to>",
+        summary: "Cut and compress a time range",
+    },
+    VerbSpec {
+        id: VerbId::ExportVideo,
+        name: "export-video",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "export-video [--speed <factor>] [--crop <col,row,cols,rows>] <path>",
+        summary: "Export current tab or Visual selection to video",
+    },
+    VerbSpec {
+        id: VerbId::ExportFrame,
+        name: "export-frame",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "export-frame [--crop <col,row,cols,rows>] <path>",
+        summary: "Export current frame to an image",
+    },
+    VerbSpec {
+        id: VerbId::ExportCancel,
+        name: "export-cancel",
+        aliases: &[],
+        normal_keys: &[],
+        visual_keys: &[],
+        count_mode: CountMode::Ignore,
+        colon_enabled: true,
+        usage: "export-cancel",
+        summary: "Cancel the active background export",
+    },
+    VerbSpec {
         id: VerbId::Set,
         name: "set",
         aliases: &[],
@@ -611,6 +695,13 @@ mod tests {
         );
         assert_eq!(lookup_key(KeyContext::Visual, Key::Char('c')), None);
         assert!(lookup_colon("crop-box").is_none());
+        assert_eq!(lookup_colon("crop").unwrap().id, VerbId::Crop);
+        assert_eq!(lookup_colon("seek").unwrap().id, VerbId::Seek);
+        assert_eq!(lookup_colon("delete").unwrap().id, VerbId::DeleteRange);
+        assert_eq!(lookup_colon("cut").unwrap().id, VerbId::CutRange);
+        assert_eq!(lookup_colon("export-video").unwrap().id, VerbId::ExportVideo);
+        assert_eq!(lookup_colon("export-frame").unwrap().id, VerbId::ExportFrame);
+        assert_eq!(lookup_colon("export-cancel").unwrap().id, VerbId::ExportCancel);
         assert_eq!(lookup_colon("speed").unwrap().id, VerbId::Speed);
         assert!(lookup_colon("info-toggle").is_none());
         assert!(lookup_colon("speed-up").is_none());
@@ -658,6 +749,13 @@ mod tests {
             (VerbId::Write, CountMode::Ignore),
             (VerbId::Quit, CountMode::Ignore),
             (VerbId::WriteQuit, CountMode::Ignore),
+            (VerbId::Crop, CountMode::Ignore),
+            (VerbId::Seek, CountMode::Ignore),
+            (VerbId::DeleteRange, CountMode::Ignore),
+            (VerbId::CutRange, CountMode::Ignore),
+            (VerbId::ExportVideo, CountMode::Ignore),
+            (VerbId::ExportFrame, CountMode::Ignore),
+            (VerbId::ExportCancel, CountMode::Ignore),
             (VerbId::Set, CountMode::Ignore),
             (VerbId::Speed, CountMode::Ignore),
         ];

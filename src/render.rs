@@ -263,16 +263,6 @@ impl Renderer {
             }
         }
 
-        // 裁剪框叠加层只改当前 UI 网格,不修改录制帧状态
-        apply_crop_overlay(
-            &mut new_grid,
-            canvas_cols,
-            canvas_rows,
-            fill_cols,
-            fill_rows,
-            crop,
-        );
-
         // 浮层最后合成,不修改录制帧状态;关闭后 grid diff 会恢复底层内容
         let mut popup_range: Option<(usize, usize)> = None;
         if let Some(lines) = popup {
@@ -297,6 +287,16 @@ impl Renderer {
                 popup_range = Some((start_row, visible));
             }
         }
+
+        // 裁剪框叠加层位于最上层,只改当前 UI 网格,不修改录制帧状态
+        apply_crop_overlay(
+            &mut new_grid,
+            canvas_cols,
+            canvas_rows,
+            fill_cols,
+            fill_rows,
+            crop,
+        );
 
         let size_changed =
             self.prev_cols != canvas_cols || self.prev_rows != canvas_rows || layout_changed;
@@ -556,6 +556,13 @@ fn apply_crop_rect(
     pen.set_inverse();
     for row in rect.row..row_end {
         for col in rect.col..col_end {
+            let top = row == rect.row;
+            let bottom = row + 1 == rect.bottom();
+            let left = col == rect.col;
+            let right = col + 1 == rect.right();
+            if !(top || bottom || left || right) {
+                continue;
+            }
             let ch = crop_box_char(rect, row, col, double);
             grid[row * canvas_cols + col] = GridCell { ch, width: 1, pen };
         }
@@ -2028,6 +2035,113 @@ mod tests {
         assert!(!rendered.contains(hud));
         assert_eq!(renderer.prev_hud, None);
         assert_eq!(renderer.prev_grid.len(), 40 * 1);
+    }
+
+    #[test]
+    fn crop_overlay_outline_keeps_interior_cells_visible() {
+        let mut vt = Vt::builder().size(6, 3).scrollback_limit(0).build();
+        vt.feed_str("ABCDEF\r\nGHIJKL\r\nMNOPQR");
+        let mut renderer = Renderer::new();
+        let mut out = Vec::new();
+        let crop = CropOverlay {
+            active: Some(CellRect {
+                col: 1,
+                row: 0,
+                cols: 4,
+                rows: 3,
+            }),
+            candidate: None,
+            cursor: None,
+        };
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                80,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                crop,
+            )
+            .unwrap();
+        let cell = |row: usize, col: usize| renderer.prev_grid[row * 80 + col];
+        assert_eq!(cell(0, 1).ch, '┌');
+        assert_eq!(cell(0, 4).ch, '┐');
+        assert_eq!(cell(2, 1).ch, '└');
+        assert_eq!(cell(2, 4).ch, '┘');
+        assert_eq!(cell(0, 2).ch, '─');
+        assert_eq!(cell(1, 1).ch, '│');
+        assert_eq!(cell(1, 4).ch, '│');
+        assert_eq!(cell(2, 2).ch, '─');
+        // 内部 cell 保持原字符和样式
+        assert_eq!(cell(1, 2).ch, 'I');
+        assert_eq!(cell(1, 3).ch, 'J');
+        assert!(!cell(1, 2).pen.is_inverse());
+        assert!(!cell(1, 3).pen.is_inverse());
+        assert_eq!(cell(0, 0).ch, 'A');
+        assert_eq!(cell(0, 5).ch, 'F');
+
+        // crop 框线位于提示浮层之上,内部保留浮层内容
+        let popup = vec![
+            PopupLine {
+                text: "abcdef".to_string(),
+                selected: false,
+            },
+            PopupLine {
+                text: "uvwxyz".to_string(),
+                selected: false,
+            },
+        ];
+        out.clear();
+        renderer
+            .render_view(
+                &mut out,
+                &vt,
+                80,
+                5,
+                Path::new("x.cast"),
+                "1s",
+                0,
+                1000,
+                &[],
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(&popup),
+                None,
+                None,
+                None,
+                crop,
+            )
+            .unwrap();
+        let cell = |row: usize, col: usize| renderer.prev_grid[row * 80 + col];
+        assert_eq!(cell(1, 1).ch, '│');
+        assert_eq!(cell(1, 2).ch, 'c');
+        assert_eq!(cell(1, 3).ch, 'd');
+        assert_eq!(cell(1, 4).ch, '│');
+        assert_eq!(cell(2, 1).ch, '└');
+        assert_eq!(cell(2, 2).ch, '─');
+        assert_eq!(cell(2, 4).ch, '┘');
+        assert_eq!(cell(2, 0).ch, 'u');
+        assert_eq!(cell(2, 5).ch, 'z');
     }
 
     #[test]

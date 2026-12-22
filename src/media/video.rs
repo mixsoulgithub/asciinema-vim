@@ -341,7 +341,7 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
         &args.output,
         options,
         args.ffmpeg.as_deref(),
-        None,
+        args.crop,
         &|| false,
         &mut |_, _| {},
     )?;
@@ -360,6 +360,7 @@ pub fn run_video(args: &VideoArgs) -> Result<(), String> {
         "frames": output.frames,
         "output_duration_ms": output_duration_ms,
         "ffmpeg_version": output.ffmpeg_version,
+        "crop": super::crop_json(args.crop),
     });
     if args.json {
         print_json(&summary)?;

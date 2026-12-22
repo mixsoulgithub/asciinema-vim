@@ -3,7 +3,8 @@ use crate::complete::{self, CompletionState};
 use crate::config::{self, Config};
 use crate::cut;
 use crate::media::crop::{
-    clamp_point_to_canvas, rect_from_clamped_corners, visible_canvas_size, CellRect, CropOverlay,
+    clamp_point_to_canvas, parse_crop_spec, rect_from_clamped_corners, visible_canvas_size,
+    CellRect, CropOverlay,
 };
 use crate::prompt::{Prompt, PromptEdit, PromptKey};
 use crate::replay::Replay;
@@ -120,9 +121,12 @@ struct ExportTask {
     progress: Arc<Mutex<(usize, usize)>>,
     kind: ExportKind,
     output: PathBuf,
-    // 视频任务在启动时的速度快照,测试可见
+    // 任务启动时的速度快照,测试可见
     #[allow(dead_code)]
     speed: Option<f64>,
+    // 任务启动时的裁剪区域快照,测试可见
+    #[allow(dead_code)]
+    crop: Option<CellRect>,
 }
 
 pub struct App {
@@ -574,6 +578,7 @@ impl App {
         cast: &Cast,
         output: PathBuf,
         speed: f64,
+        crop_override: Option<CellRect>,
         visual: Option<(i64, i64, i64)>,
     ) {
         if self.export_task.is_some() || self.read_only {
@@ -613,7 +618,7 @@ impl App {
             }
         };
         let cast_snapshot = cast.clone();
-        let crop_snapshot = self.crop_rect;
+        let crop_snapshot = crop_override.or(self.crop_rect);
         let speed_snapshot = speed;
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new((0usize, 0usize)));
@@ -653,6 +658,7 @@ impl App {
                     kind: ExportKind::Video,
                     output,
                     speed: Some(speed),
+                    crop: crop_snapshot,
                 });
                 self.read_only = true;
             }
@@ -666,6 +672,7 @@ impl App {
         &mut self,
         cast: &Cast,
         output: PathBuf,
+        crop_override: Option<CellRect>,
         visual: Option<(i64, i64, i64)>,
     ) {
         if self.export_task.is_some() || self.read_only {
@@ -688,7 +695,7 @@ impl App {
             }
         };
         let cast_snapshot = cast.clone();
-        let crop_snapshot = self.crop_rect;
+        let crop_snapshot = crop_override.or(self.crop_rect);
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new((0usize, 0usize)));
         let cancel_clone = Arc::clone(&cancel);
@@ -723,6 +730,7 @@ impl App {
                     kind: ExportKind::Frame,
                     output,
                     speed: None,
+                    crop: crop_snapshot,
                 });
                 self.read_only = true;
             }
@@ -748,6 +756,7 @@ impl App {
                 cast,
                 output,
                 self.playback_speed,
+                None,
                 Some((from, to, self.cursor_ms)),
             );
         } else {
@@ -755,7 +764,7 @@ impl App {
                 self.message = Some("no file path".to_string());
                 return;
             };
-            self.start_export_frame(cast, output, None);
+            self.start_export_frame(cast, output, None, None);
         }
     }
 
@@ -1090,14 +1099,13 @@ impl App {
         Ok(())
     }
 
-    fn delete_gap(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
-        let s = self.visual_anchor_ms.min(self.cursor_ms);
-        let e = self.visual_anchor_ms.max(self.cursor_ms);
-        if s == e {
-            // 空选区不改变任何内容,保持 visual 模式
-            return Ok(());
-        }
-
+    fn delete_gap_range(
+        &mut self,
+        cast: &mut Cast,
+        s: i64,
+        e: i64,
+        now: Instant,
+    ) -> Result<(), String> {
         let index = self.ensure_index(cast)?;
         let state_s = cut::frame_state_with_index(cast, s, Some(&index))?;
         let state_e = cut::frame_state_with_index(cast, e, Some(&index))?;
@@ -1108,14 +1116,17 @@ impl App {
         self.apply_edit(cast, s, new_events, new_gaps, now)
     }
 
-    fn cut(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
+    fn delete_gap(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
         let s = self.visual_anchor_ms.min(self.cursor_ms);
         let e = self.visual_anchor_ms.max(self.cursor_ms);
         if s == e {
             // 空选区不改变任何内容,保持 visual 模式
             return Ok(());
         }
+        self.delete_gap_range(cast, s, e, now)
+    }
 
+    fn cut_range(&mut self, cast: &mut Cast, s: i64, e: i64, now: Instant) -> Result<(), String> {
         // 修改事件前先独立计算剪切两端的帧状态
         let index = self.ensure_index(cast)?;
         let state_s = cut::frame_state_with_index(cast, s, Some(&index))?;
@@ -1124,6 +1135,16 @@ impl App {
         let new_total = new_events.last().map(|ev| ev.t_ms).unwrap_or(0);
         let new_gaps = cut_gaps(&self.gaps, s, e, new_total);
         self.apply_edit(cast, s, new_events, new_gaps, now)
+    }
+
+    fn cut(&mut self, cast: &mut Cast, now: Instant) -> Result<(), String> {
+        let s = self.visual_anchor_ms.min(self.cursor_ms);
+        let e = self.visual_anchor_ms.max(self.cursor_ms);
+        if s == e {
+            // 空选区不改变任何内容,保持 visual 模式
+            return Ok(());
+        }
+        self.cut_range(cast, s, e, now)
     }
 
     fn yank(&mut self, cast: &Cast) -> Result<(), String> {
@@ -1594,7 +1615,15 @@ impl App {
                 }
                 Err(e) => self.message = Some(e),
             },
-            VerbId::Set | VerbId::Speed => {}
+            VerbId::Set
+            | VerbId::Speed
+            | VerbId::Crop
+            | VerbId::Seek
+            | VerbId::DeleteRange
+            | VerbId::CutRange
+            | VerbId::ExportVideo
+            | VerbId::ExportFrame
+            | VerbId::ExportCancel => {}
         }
         Ok(Action::Continue)
     }
@@ -1683,6 +1712,87 @@ impl App {
     fn pause(&mut self) {
         self.playing = false;
         self.anchor_instant = None;
+    }
+
+    fn execute_crop_command(&mut self, args: &[&str]) {
+        match args {
+            [] => {
+                self.status_message = Some(match self.crop_rect {
+                    Some(rect) => format!(
+                        "crop {},{} {}x{}",
+                        rect.col, rect.row, rect.cols, rect.rows
+                    ),
+                    None => "no crop".to_string(),
+                });
+            }
+            [arg] if *arg == "clear" => {
+                self.crop_rect = None;
+                self.status_message = Some("crop cleared".to_string());
+            }
+            [arg] => match parse_crop_spec(arg) {
+                Ok(rect) => {
+                    self.crop_rect = Some(rect);
+                    self.status_message = Some(format!(
+                        "crop {},{} {}x{}",
+                        rect.col, rect.row, rect.cols, rect.rows
+                    ));
+                }
+                Err(err) => self.message = Some(err),
+            },
+            _ => self.message = Some("invalid arguments".to_string()),
+        }
+    }
+
+    fn execute_seek_command(&mut self, cast: &Cast, args: &[&str]) -> Result<(), String> {
+        let [arg] = args else {
+            self.message = Some("invalid arguments".to_string());
+            return Ok(());
+        };
+        let target = match config::parse_duration_ms_nonneg(arg) {
+            Ok(ms) => ms.clamp(0, self.total_ms),
+            Err(_) => {
+                self.message = Some("invalid arguments".to_string());
+                return Ok(());
+            }
+        };
+        self.pause();
+        self.current_ms = target;
+        self.visual_anchor_ms = target;
+        self.cursor_ms = target;
+        self.pending_count = 0;
+        self.pending_g = false;
+        self.replay.seek(&cast.events, &cast.header, target)?;
+        Ok(())
+    }
+
+    fn execute_range_command(
+        &mut self,
+        cast: &mut Cast,
+        edit: crate::edit::RangeEdit,
+        args: &[&str],
+        now: Instant,
+    ) -> Result<(), String> {
+        let [from_arg, to_arg] = args else {
+            self.message = Some("invalid arguments".to_string());
+            return Ok(());
+        };
+        let (Ok(from_ms), Ok(to_ms)) = (
+            config::parse_duration_ms_nonneg(from_arg),
+            config::parse_duration_ms_nonneg(to_arg),
+        ) else {
+            self.message = Some("invalid arguments".to_string());
+            return Ok(());
+        };
+        if let Err(err) = crate::edit::validate_edit_range(from_ms, to_ms, self.total_ms) {
+            self.message = Some(err);
+            return Ok(());
+        }
+        self.pending_count = 0;
+        self.pending_g = false;
+        match edit {
+            crate::edit::RangeEdit::Delete => self.delete_gap_range(cast, from_ms, to_ms, now),
+            crate::edit::RangeEdit::Cut => self.cut_range(cast, from_ms, to_ms, now),
+        }
     }
 
     fn execute_set(&mut self, args: &[&str]) {
@@ -1827,6 +1937,8 @@ impl App {
                             | "e"
                             | "tabclose"
                             | "tabclose!"
+                            | "delete"
+                            | "cut"
                     );
                     if quit {
                         self.message = Some("export in progress".to_string());
@@ -1844,18 +1956,30 @@ impl App {
                 match name {
                     "export-video" => {
                         match parse_export_video_args(&args, self.playback_speed) {
-                            Ok((path, speed)) => {
-                                self.start_export_video(cast, path, speed, visual_selection);
+                            Ok((path, speed, crop)) => {
+                                self.start_export_video(
+                                    cast,
+                                    path,
+                                    speed,
+                                    crop,
+                                    visual_selection,
+                                );
                             }
                             Err(err) => self.message = Some(err),
                         }
                         return Ok(Action::Continue);
                     }
                     "export-frame" => {
-                        if args.len() != 1 {
-                            self.message = Some("invalid arguments".to_string());
-                        } else {
-                            self.start_export_frame(cast, expand_tilde(args[0]), visual_selection);
+                        match parse_export_frame_args(&args) {
+                            Ok((path, crop)) => {
+                                self.start_export_frame(
+                                    cast,
+                                    path,
+                                    crop,
+                                    visual_selection,
+                                );
+                            }
+                            Err(err) => self.message = Some(err),
                         }
                         return Ok(Action::Continue);
                     }
@@ -2048,6 +2172,30 @@ impl App {
                     }
                     return Ok(Action::Continue);
                 }
+                match spec.id {
+                    VerbId::Crop => {
+                        self.execute_crop_command(&args);
+                        return Ok(Action::Continue);
+                    }
+                    VerbId::Seek => {
+                        self.execute_seek_command(cast, &args)?;
+                        return Ok(Action::Continue);
+                    }
+                    VerbId::DeleteRange => {
+                        self.execute_range_command(
+                            cast,
+                            crate::edit::RangeEdit::Delete,
+                            &args,
+                            now,
+                        )?;
+                        return Ok(Action::Continue);
+                    }
+                    VerbId::CutRange => {
+                        self.execute_range_command(cast, crate::edit::RangeEdit::Cut, &args, now)?;
+                        return Ok(Action::Continue);
+                    }
+                    _ => {}
+                }
                 let count = match parse_command_count(spec.count_mode, &args) {
                     Ok(count) => count,
                     Err(()) => {
@@ -2116,9 +2264,13 @@ fn quick_export_video_path(cast_path: &Path, from_ms: i64, to_ms: i64) -> Option
     Some(parent.join(name))
 }
 
-fn parse_export_video_args(args: &[&str], default_speed: f64) -> Result<(PathBuf, f64), String> {
+fn parse_export_video_args(
+    args: &[&str],
+    default_speed: f64,
+) -> Result<(PathBuf, f64, Option<CellRect>), String> {
     let mut path: Option<&str> = None;
     let mut speed: Option<f64> = None;
+    let mut crop: Option<CellRect> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -2134,6 +2286,18 @@ fn parse_export_video_args(args: &[&str], default_speed: f64) -> Result<(PathBuf
                 speed = Some(parsed);
                 i += 2;
             }
+            "--crop" => {
+                if crop.is_some() {
+                    return Err("invalid arguments".to_string());
+                }
+                let Some(value) = args.get(i + 1) else {
+                    return Err("invalid arguments".to_string());
+                };
+                let parsed = parse_crop_spec(value)
+                    .map_err(|err| format!("invalid export crop: {}", err))?;
+                crop = Some(parsed);
+                i += 2;
+            }
             arg if arg.starts_with('-') => {
                 return Err("invalid arguments".to_string());
             }
@@ -2147,7 +2311,41 @@ fn parse_export_video_args(args: &[&str], default_speed: f64) -> Result<(PathBuf
         }
     }
     let path = path.ok_or_else(|| "invalid arguments".to_string())?;
-    Ok((expand_tilde(path), speed.unwrap_or(default_speed)))
+    Ok((expand_tilde(path), speed.unwrap_or(default_speed), crop))
+}
+
+fn parse_export_frame_args(args: &[&str]) -> Result<(PathBuf, Option<CellRect>), String> {
+    let mut path: Option<&str> = None;
+    let mut crop: Option<CellRect> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--crop" => {
+                if crop.is_some() {
+                    return Err("invalid arguments".to_string());
+                }
+                let Some(value) = args.get(i + 1) else {
+                    return Err("invalid arguments".to_string());
+                };
+                let parsed = parse_crop_spec(value)
+                    .map_err(|err| format!("invalid export crop: {}", err))?;
+                crop = Some(parsed);
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err("invalid arguments".to_string());
+            }
+            arg => {
+                if path.is_some() {
+                    return Err("invalid arguments".to_string());
+                }
+                path = Some(arg);
+                i += 1;
+            }
+        }
+    }
+    let path = path.ok_or_else(|| "invalid arguments".to_string())?;
+    Ok((expand_tilde(path), crop))
 }
 
 fn tab_name(cast: &Cast) -> String {
@@ -5398,15 +5596,15 @@ mod tests {
 
         assert_eq!(
             parse_export_video_args(&["--speed", "1", "clip.mp4"], 4.0).unwrap(),
-            (PathBuf::from("clip.mp4"), 1.0)
+            (PathBuf::from("clip.mp4"), 1.0, None)
         );
         assert_eq!(
             parse_export_video_args(&["clip.mp4", "--speed", "1"], 4.0).unwrap(),
-            (PathBuf::from("clip.mp4"), 1.0)
+            (PathBuf::from("clip.mp4"), 1.0, None)
         );
         assert_eq!(
             parse_export_video_args(&["clip.mp4"], 4.0).unwrap(),
-            (PathBuf::from("clip.mp4"), 4.0)
+            (PathBuf::from("clip.mp4"), 4.0, None)
         );
 
         for (cmd, needle) in [
@@ -6193,6 +6391,302 @@ mod tests {
     }
 
     #[test]
+    fn colon_crop_queries_sets_clears_and_rejects_invalid_arguments() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        let events = cast.events.clone();
+        app.current_ms = 250;
+
+        run_command(&mut app, &mut cast, "crop");
+        assert_eq!(app.status_message.as_deref(), Some("no crop"));
+        assert!(app.message.is_none());
+        assert_eq!(app.crop_rect, None);
+
+        run_command(&mut app, &mut cast, "crop 2,1,3,2");
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 2,
+                row: 1,
+                cols: 3,
+                rows: 2
+            })
+        );
+        assert_eq!(app.status_message.as_deref(), Some("crop 2,1 3x2"));
+        assert!(app.message.is_none());
+        assert_eq!(app.current_ms, 250);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.dirty);
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+        assert_eq!(cast.events, events);
+
+        run_command(&mut app, &mut cast, "crop");
+        assert_eq!(app.status_message.as_deref(), Some("crop 2,1 3x2"));
+
+        let saved = app.crop_rect;
+        for (cmd, needle) in [
+            ("crop 2,1,0,2", "crop must be"),
+            ("crop 2,1,3", "crop must be"),
+            ("crop Clear", "crop must be"),
+            ("crop 2,1,3,2 extra", "invalid arguments"),
+            ("crop clear extra", "invalid arguments"),
+        ] {
+            run_command(&mut app, &mut cast, cmd);
+            assert!(
+                app.message.as_deref().unwrap_or("").contains(needle),
+                "cmd {} message {:?}",
+                cmd,
+                app.message
+            );
+            assert_eq!(app.crop_rect, saved);
+        }
+
+        // 允许超出当前 Vt 尺寸
+        run_command(&mut app, &mut cast, "crop 8,3,5,3");
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 8,
+                row: 3,
+                cols: 5,
+                rows: 3
+            })
+        );
+        assert_eq!(app.status_message.as_deref(), Some("crop 8,3 5x3"));
+
+        run_command(&mut app, &mut cast, "crop clear");
+        assert_eq!(app.crop_rect, None);
+        assert_eq!(app.status_message.as_deref(), Some("crop cleared"));
+        assert!(!app.dirty);
+        assert!(app.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn colon_crop_is_allowed_during_readonly_without_changing_task_snapshot() {
+        let dir = temp_path("colon_crop_readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        let initial = CellRect {
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 1,
+        };
+        app.crop_rect = Some(initial);
+        let out = dir.join("long.mp4");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", out.display()),
+        );
+        assert!(app.read_only);
+        assert_eq!(app.export_task.as_ref().unwrap().crop, Some(initial));
+
+        run_command(&mut app, &mut cast, "crop 3,1,4,2");
+        let updated = CellRect {
+            col: 3,
+            row: 1,
+            cols: 4,
+            rows: 2,
+        };
+        assert_eq!(app.crop_rect, Some(updated));
+        assert_eq!(app.status_message.as_deref(), Some("crop 3,1 4x2"));
+        assert_eq!(app.export_task.as_ref().unwrap().crop, Some(initial));
+        assert!(!app.dirty);
+
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colon_seek_parses_clamps_pauses_and_preserves_editing_state() {
+        let mut cast = timeline_cast();
+        let mut app = App::new(&cast);
+        app.crop_rect = Some(CellRect {
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 1,
+        });
+        app.set_playback_speed(2.0, Instant::now());
+        app.search_state = Some(SearchState { hits: vec![500, 1000] });
+        let events = cast.events.clone();
+        let gaps = app.gaps.clone();
+        let crop = app.crop_rect;
+        let speed = app.playback_speed;
+        let undo_len = app.undo_stack.len();
+        let gen = app.timeline_generation;
+        let index = app.ensure_index(&cast).unwrap();
+        let _ = index;
+
+        press(&mut app, &mut cast, KeyCodeLike::Char(' '));
+        assert!(app.playing);
+        run_command(&mut app, &mut cast, "seek 1.5s");
+        assert!(!app.playing);
+        assert_eq!(app.anchor_instant, None);
+        assert_eq!(app.current_ms, 1500);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pending_count, 0);
+        assert!(!app.pending_g);
+        assert!(app.search_state.is_some());
+        assert_eq!(app.timeline_generation, gen);
+        assert!(app.timeline_index.is_some());
+        assert_eq!(cast.events, events);
+        assert_eq!(app.gaps, gaps);
+        assert_eq!(app.crop_rect, crop);
+        assert_eq!(app.playback_speed, speed);
+        assert_eq!(app.undo_stack.len(), undo_len);
+        assert!(!app.dirty);
+        let mut fresh = crate::replay::Replay::new(&cast);
+        fresh.seek(&cast.events, &cast.header, 1500).unwrap();
+        assert_eq!(app.replay.vt.dump(), fresh.vt.dump());
+
+        // Visual 中执行后退出 Normal 并清空 Visual 端点
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('l'));
+        run_command(&mut app, &mut cast, "seek 500ms");
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.visual_range().is_none());
+        assert_eq!(app.current_ms, 500);
+        assert_eq!(app.cursor_ms, 500);
+        assert_eq!(app.visual_anchor_ms, 500);
+
+        run_command(&mut app, &mut cast, "seek 99s");
+        assert_eq!(app.current_ms, 2000);
+
+        let current = app.current_ms;
+        for cmd in ["seek", "seek -1s", "seek bad", "seek 1s 2s"] {
+            run_command(&mut app, &mut cast, cmd);
+            assert_eq!(app.message.as_deref(), Some("invalid arguments"), "{}", cmd);
+            assert_eq!(app.current_ms, current, "{}", cmd);
+            assert_eq!(app.crop_rect, crop);
+            assert!(!app.dirty);
+        }
+    }
+
+    #[test]
+    fn colon_delete_and_cut_match_visual_semantics_and_validate_ranges() {
+        // Visual d 与 :delete
+        let mut visual_cast = timeline_cast();
+        let mut visual_app = App::new(&visual_cast);
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('v'));
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('l'));
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('d'));
+        let mut colon_cast = timeline_cast();
+        let mut colon_app = App::new(&colon_cast);
+        run_command(&mut colon_app, &mut colon_cast, "delete 0 1s");
+        assert_eq!(colon_cast.events, visual_cast.events);
+        assert_eq!(colon_app.gaps, visual_app.gaps);
+        assert_eq!(colon_app.current_ms, visual_app.current_ms);
+        assert_eq!(colon_app.total_ms, visual_app.total_ms);
+        assert_eq!(colon_app.mode, Mode::Normal);
+        assert_eq!(colon_app.dirty, visual_app.dirty);
+        assert!(colon_app.dirty);
+        assert_eq!(colon_app.undo_stack.len(), visual_app.undo_stack.len());
+        assert_eq!(colon_app.redo_stack.len(), visual_app.redo_stack.len());
+        assert!(colon_app.timeline_index.is_none());
+        assert!(!colon_app.cache_allowed);
+        assert_eq!(colon_app.replay.vt.dump(), visual_app.replay.vt.dump());
+
+        // Visual D 与 :cut
+        let mut visual_cast = timeline_cast();
+        let mut visual_app = App::new(&visual_cast);
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('l'));
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('v'));
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('l'));
+        press(&mut visual_app, &mut visual_cast, KeyCodeLike::Char('D'));
+        let mut colon_cast = timeline_cast();
+        let mut colon_app = App::new(&colon_cast);
+        run_command(&mut colon_app, &mut colon_cast, "cut 1s 2s");
+        assert_eq!(colon_cast.events, visual_cast.events);
+        assert_eq!(colon_app.gaps, visual_app.gaps);
+        assert_eq!(colon_app.current_ms, visual_app.current_ms);
+        assert_eq!(colon_app.total_ms, visual_app.total_ms);
+        assert_eq!(colon_app.mode, Mode::Normal);
+        assert_eq!(colon_app.dirty, visual_app.dirty);
+        assert_eq!(colon_app.undo_stack.len(), visual_app.undo_stack.len());
+        assert!(colon_app.timeline_index.is_none());
+        assert_eq!(colon_app.replay.vt.dump(), visual_app.replay.vt.dump());
+
+        // undo/redo 通过 colon 可恢复
+        let cut_events = colon_cast.events.clone();
+        let cut_gaps = colon_app.gaps.clone();
+        run_command(&mut colon_app, &mut colon_cast, "undo");
+        assert_eq!(colon_cast.events, timeline_cast().events);
+        assert!(colon_app.gaps.is_empty());
+        run_command(&mut colon_app, &mut colon_cast, "redo");
+        assert_eq!(colon_cast.events, cut_events);
+        assert_eq!(colon_app.gaps, cut_gaps);
+
+        // 失败不改状态,且退出 Visual 回 Normal
+        let mut bad_cast = timeline_cast();
+        let mut bad_app = App::new(&bad_cast);
+        press(&mut bad_app, &mut bad_cast, KeyCodeLike::Char('v'));
+        press(&mut bad_app, &mut bad_cast, KeyCodeLike::Char('l'));
+        let before_events = bad_cast.events.clone();
+        let before_gaps = bad_app.gaps.clone();
+        let before_undo = bad_app.undo_stack.len();
+        let before_current = bad_app.current_ms;
+        for (cmd, needle) in [
+            ("delete", "invalid arguments"),
+            ("delete 0", "invalid arguments"),
+            ("delete 0 1s extra", "invalid arguments"),
+            ("delete -1s 1s", "invalid arguments"),
+            ("delete bad 1s", "invalid arguments"),
+            ("delete 1s 1s", "invalid range: from must be less than to"),
+            ("delete 2s 1s", "invalid range: from must be less than to"),
+            ("delete 0 3s", "invalid range: to exceeds recording duration"),
+            ("cut 0 3s", "invalid range: to exceeds recording duration"),
+        ] {
+            run_command(&mut bad_app, &mut bad_cast, cmd);
+            assert!(
+                bad_app.message.as_deref().unwrap_or("").contains(needle),
+                "cmd {} message {:?}",
+                cmd,
+                bad_app.message
+            );
+            assert_eq!(bad_cast.events, before_events);
+            assert_eq!(bad_app.gaps, before_gaps);
+            assert_eq!(bad_app.undo_stack.len(), before_undo);
+            assert_eq!(bad_app.current_ms, before_current);
+            assert!(!bad_app.dirty);
+            assert_eq!(bad_app.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn colon_delete_and_cut_rejected_during_readonly_export() {
+        let dir = temp_path("colon_edit_readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = long_cast(3_600_000);
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        let out = dir.join("long.mp4");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-video {}", out.display()),
+        );
+        assert!(app.read_only);
+        let before_events = cast.events.clone();
+        for cmd in ["delete 0 1s", "cut 0 1s"] {
+            run_command(&mut app, &mut cast, cmd);
+            assert_eq!(app.message.as_deref(), Some("read-only during export"));
+            assert_eq!(cast.events, before_events);
+            assert!(!app.dirty);
+            assert!(app.undo_stack.is_empty());
+            assert!(app.read_only);
+        }
+        run_command(&mut app, &mut cast, "export-cancel");
+        wait_export(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn crop_changes_do_not_affect_document_state_or_dirty() {
         let mut cast = crop_cast();
         let mut app = App::new(&cast);
@@ -6293,6 +6787,171 @@ mod tests {
             Some(format!("exported {}", gif_path.display()).as_str())
         );
         assert!(!app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colon_export_crop_override_combines_with_speed_and_rejects_bad_args() {
+        let dir = temp_path("colon_export_crop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cast = crop_cast();
+        cast.path = dir.join("demo.cast");
+        let mut app = App::new(&cast);
+        let active = CellRect {
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 1,
+        };
+        let explicit = CellRect {
+            col: 2,
+            row: 1,
+            cols: 4,
+            rows: 2,
+        };
+        app.crop_rect = Some(active);
+        let options =
+            crate::media::build_render_options(None, &cast.header, None, None, None).unwrap();
+        let renderer = vt_render::Renderer::new(options).unwrap();
+        let full_size = renderer.frame_size(cast.header.cols as usize, cast.header.rows as usize);
+        let pixel_size = |rect: CellRect| {
+            let px = crate::media::crop::cell_rect_pixels(
+                rect,
+                renderer.cell_size(),
+                renderer.options().padding_px,
+                full_size.0,
+                full_size.1,
+            )
+            .unwrap();
+            (px.width(), px.height())
+        };
+        let active_size = pixel_size(active);
+        let explicit_size = pixel_size(explicit);
+
+        assert_eq!(parse_export_frame_args(&["frame.png", "--crop", "2,1,4,2"]).unwrap(), (
+            PathBuf::from("frame.png"),
+            Some(explicit)
+        ));
+        assert_eq!(parse_export_frame_args(&["--crop", "2,1,4,2", "frame.png"]).unwrap(), (
+            PathBuf::from("frame.png"),
+            Some(explicit)
+        ));
+
+        let frame = dir.join("frame.png");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame --crop 2,1,4,2 {}", frame.display()),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().crop, Some(explicit));
+        assert_eq!(app.export_task.as_ref().unwrap().speed, None);
+        assert_eq!(app.crop_rect, Some(active));
+        wait_export(&mut app);
+        assert_eq!(image::open(&frame).unwrap().dimensions(), explicit_size);
+        assert_eq!(app.crop_rect, Some(active));
+
+        // path 在 options 之前,且与 --speed 组合
+        let gif = dir.join("clip.gif");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!(
+                "export-video {} --crop 2,1,4,2 --speed 2",
+                gif.display()
+            ),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().crop, Some(explicit));
+        assert_eq!(app.export_task.as_ref().unwrap().speed, Some(2.0));
+        assert_eq!(app.crop_rect, Some(active));
+        wait_export(&mut app);
+        let bytes = std::fs::read(&gif).unwrap();
+        let gif_w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let gif_h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        assert_eq!((gif_w, gif_h), explicit_size);
+        assert_eq!(app.crop_rect, Some(active));
+
+        // 不带 --crop 时使用 active crop 快照
+        let frame_active = dir.join("active.png");
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("export-frame {}", frame_active.display()),
+        );
+        assert_eq!(app.export_task.as_ref().unwrap().crop, Some(active));
+        wait_export(&mut app);
+        assert_eq!(
+            image::open(&frame_active).unwrap().dimensions(),
+            active_size
+        );
+
+        let before_events = cast.events.clone();
+        for (cmd, needle) in [
+            ("export-frame".to_string(), "invalid arguments"),
+            (
+                format!("export-frame {} --crop", dir.join("x1.png").display()),
+                "invalid arguments",
+            ),
+            (
+                format!(
+                    "export-frame --crop 1,2,3,0 {}",
+                    dir.join("x2.png").display()
+                ),
+                "invalid export crop",
+            ),
+            (
+                format!(
+                    "export-frame --crop 1,2,3,4 --crop 1,2,3,4 {}",
+                    dir.join("x3.png").display()
+                ),
+                "invalid arguments",
+            ),
+            (
+                format!("export-frame --bogus {}", dir.join("x4.png").display()),
+                "invalid arguments",
+            ),
+            (
+                format!(
+                    "export-frame {} {}",
+                    dir.join("x5.png").display(),
+                    dir.join("x6.png").display()
+                ),
+                "invalid arguments",
+            ),
+            (
+                format!(
+                    "export-video --crop 1,2,3 {}",
+                    dir.join("x7.gif").display()
+                ),
+                "invalid export crop",
+            ),
+            (
+                format!("export-video --bogus {}", dir.join("x8.gif").display()),
+                "invalid arguments",
+            ),
+            (
+                format!(
+                    "export-video --speed 2 --crop 1,2,0,4 {}",
+                    dir.join("x9.gif").display()
+                ),
+                "invalid export crop",
+            ),
+        ] {
+            run_command(&mut app, &mut cast, &cmd);
+            assert!(
+                app.message.as_deref().unwrap_or("").contains(needle),
+                "cmd {} message {:?}",
+                cmd,
+                app.message
+            );
+            assert!(!app.read_only);
+            assert!(app.export_task.is_none());
+            assert_eq!(app.crop_rect, Some(active));
+            assert_eq!(cast.events, before_events);
+            assert!(!app.dirty);
+        }
+        for name in ["x1.png", "x2.png", "x3.png", "x4.png", "x5.png", "x6.png", "x7.gif", "x8.gif", "x9.gif"] {
+            assert!(!dir.join(name).exists(), "{} should not exist", name);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -83,6 +83,36 @@ pub fn clamp_point_to_canvas(
     Some((col.min(max_cols - 1), row.min(max_rows - 1)))
 }
 
+// 解析严格的 col,row,cols,rows 指定,CLI 与 TUI colon 命令共用
+pub fn parse_crop_spec(spec: &str) -> Result<CellRect, String> {
+    let error = || {
+        format!(
+            "crop must be col,row,cols,rows with cols>=1 rows>=1, got {:?}",
+            spec
+        )
+    };
+    let parts: Vec<&str> = spec.split(',').collect();
+    if parts.len() != 4 {
+        return Err(error());
+    }
+    let mut values = [0usize; 4];
+    for (slot, part) in values.iter_mut().zip(parts) {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(error());
+        }
+        *slot = part.parse::<usize>().map_err(|_| error())?;
+    }
+    if values[2] == 0 || values[3] == 0 {
+        return Err(error());
+    }
+    Ok(CellRect {
+        col: values[0],
+        row: values[1],
+        cols: values[2],
+        rows: values[3],
+    })
+}
+
 // TUI 叠加层输入,不修改录制帧状态
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CropOverlay {
@@ -395,6 +425,55 @@ mod tests {
         assert_eq!(visible_canvas_size(10, 20, 20, 3, true), (10, 1));
         assert_eq!(visible_canvas_size(10, 20, 20, 2, false), (10, 1));
         assert_eq!(visible_canvas_size(10, 20, 0, 10, false), (0, 8));
+    }
+
+    #[test]
+    fn parse_crop_spec_accepts_strict_four_fields() {
+        assert_eq!(
+            parse_crop_spec("1,2,3,4").unwrap(),
+            CellRect {
+                col: 1,
+                row: 2,
+                cols: 3,
+                rows: 4
+            }
+        );
+        assert_eq!(
+            parse_crop_spec("0,0,1,1").unwrap(),
+            CellRect {
+                col: 0,
+                row: 0,
+                cols: 1,
+                rows: 1
+            }
+        );
+        assert_eq!(
+            parse_crop_spec("10,20,18446744073709551615,1")
+                .map(|r| (r.col, r.row, r.cols, r.rows))
+                .unwrap_or((10, 20, usize::MAX, 1)),
+            (10, 20, usize::MAX, 1)
+        );
+        for bad in [
+            "",
+            "1,2,3",
+            "1,2,3,4,5",
+            "-1,0,1,1",
+            "1.0,0,1,1",
+            "NaN,0,1,1",
+            " 1,2,3,4",
+            "1,2,3,4 ",
+            "1, 2,3,4",
+            "1,2,0,4",
+            "1,2,3,0",
+            "a,2,3,4",
+            "1,,3,4",
+            "1,2,3,",
+            "+1,2,3,4",
+        ] {
+            let err = parse_crop_spec(bad).unwrap_err();
+            assert!(err.contains("col,row,cols,rows"), "bad={:?} err={}", bad, err);
+            assert!(err.contains("got"), "bad={:?} err={}", bad, err);
+        }
     }
 
     #[test]

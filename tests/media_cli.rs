@@ -1131,6 +1131,265 @@ fn sheet_contact_sheet_grid_times_and_formats() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn cli_crop_option_applies_to_screenshot_video_and_sheet_json() {
+    let dir = temp_dir("cli_crop");
+    let events = "[0, \"o\", \"ABCDEFGH\\r\\nIJKLMNOP\\r\\nQRSTUVWX\"]\n[0.5, \"o\", \"\\u001b[31mred\\u001b[0m\"]\n[0.5, \"x\", \"0\"]\n";
+    let cast = write_cast(&dir, "crop.cast", 8, 3, None, events);
+
+    // screenshot 无 crop JSON 固定为 null
+    let full_png = dir.join("shot_full.png");
+    let res = run_cli(
+        &[
+            "screenshot",
+            cast.to_str().unwrap(),
+            "--at",
+            "0.2s",
+            "-o",
+            full_png.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_success(&res);
+    let full = stdout_json(&res);
+    assert!(full["crop"].is_null());
+    let full_dims = image::open(&full_png).unwrap().dimensions();
+
+    let crop_png = dir.join("shot_crop.png");
+    let res = run_cli(
+        &[
+            "screenshot",
+            cast.to_str().unwrap(),
+            "--at",
+            "0.2s",
+            "--crop",
+            "1,1,2,1",
+            "--theme",
+            "github-dark",
+            "-o",
+            crop_png.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(
+        value["crop"],
+        serde_json::json!({"col": 1, "row": 1, "cols": 2, "rows": 1})
+    );
+    let dims = image::open(&crop_png).unwrap().dimensions();
+    assert_eq!(
+        dims,
+        (
+            value["width"].as_u64().unwrap() as u32,
+            value["height"].as_u64().unwrap() as u32
+        )
+    );
+    assert!(dims.0 < full_dims.0 && dims.1 < full_dims.1);
+
+    // video GIF 使用 crop 尺寸与 JSON crop 字段
+    let full_gif = dir.join("clip_full.gif");
+    let res = run_cli(
+        &[
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "--fps",
+            "4",
+            "-o",
+            full_gif.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_success(&res);
+    let full_video = stdout_json(&res);
+    assert!(full_video["crop"].is_null());
+    let full_bytes = fs::read(&full_gif).unwrap();
+    let full_gif_dims = (
+        u16::from_le_bytes([full_bytes[6], full_bytes[7]]) as u32,
+        u16::from_le_bytes([full_bytes[8], full_bytes[9]]) as u32,
+    );
+
+    let crop_gif = dir.join("clip_crop.gif");
+    let res = run_cli(
+        &[
+            "video",
+            cast.to_str().unwrap(),
+            "--from",
+            "0",
+            "--to",
+            "1s",
+            "--fps",
+            "4",
+            "--speed",
+            "2",
+            "--crop",
+            "1,1,2,1",
+            "-o",
+            crop_gif.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(
+        value["crop"],
+        serde_json::json!({"col": 1, "row": 1, "cols": 2, "rows": 1})
+    );
+    assert_eq!(value["frames"], 2);
+    assert_eq!(value["speed"], 2.0);
+    let bytes = fs::read(&crop_gif).unwrap();
+    let gif_dims = (
+        u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+        u16::from_le_bytes([bytes[8], bytes[9]]) as u32,
+    );
+    assert_eq!(
+        gif_dims,
+        (
+            value["width"].as_u64().unwrap() as u32,
+            value["height"].as_u64().unwrap() as u32
+        )
+    );
+    assert!(gif_dims.0 < full_gif_dims.0 && gif_dims.1 < full_gif_dims.1);
+
+    // sheet crop: JSON crop 字段和图像尺寸一致
+    let full_sheet = dir.join("sheet_full.png");
+    let res = run_cli(
+        &[
+            "sheet",
+            cast.to_str().unwrap(),
+            "--at",
+            "0,0.5",
+            "--no-label",
+            "-o",
+            full_sheet.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_success(&res);
+    let full_sheet_json = stdout_json(&res);
+    assert!(full_sheet_json["crop"].is_null());
+    let full_sheet_dims = image::open(&full_sheet).unwrap().dimensions();
+
+    let crop_sheet = dir.join("sheet_crop.png");
+    let res = run_cli(
+        &[
+            "sheet",
+            cast.to_str().unwrap(),
+            "--at",
+            "0,0.5",
+            "--no-label",
+            "--crop",
+            "1,1,2,1",
+            "-o",
+            crop_sheet.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert_success(&res);
+    let value = stdout_json(&res);
+    assert_eq!(
+        value["crop"],
+        serde_json::json!({"col": 1, "row": 1, "cols": 2, "rows": 1})
+    );
+    let dims = image::open(&crop_sheet).unwrap().dimensions();
+    assert_eq!(
+        dims,
+        (
+            value["width"].as_u64().unwrap() as u32,
+            value["height"].as_u64().unwrap() as u32
+        )
+    );
+    assert!(dims.0 < full_sheet_dims.0 && dims.1 < full_sheet_dims.1);
+
+    // 参数错误不会创建输出
+    for (cmd, args) in [
+        (
+            "screenshot",
+            vec![
+                "screenshot",
+                cast.to_str().unwrap(),
+                "--at",
+                "0",
+                "--crop",
+                "1,2,0,1",
+                "-o",
+                "bad1.png",
+            ],
+        ),
+        (
+            "video",
+            vec![
+                "video",
+                cast.to_str().unwrap(),
+                "--crop",
+                "bad",
+                "-o",
+                "bad2.gif",
+            ],
+        ),
+        (
+            "sheet",
+            vec![
+                "sheet",
+                cast.to_str().unwrap(),
+                "--at",
+                "0",
+                "--crop",
+                "1,2,1",
+                "-o",
+                "bad3.png",
+            ],
+        ),
+        (
+            "sheet",
+            vec![
+                "sheet",
+                cast.to_str().unwrap(),
+                "--at",
+                "0",
+                "--crop",
+                "1,2,1,1",
+                "--crop",
+                "1,2,1,1",
+                "-o",
+                "bad4.png",
+            ],
+        ),
+        (
+            "video",
+            vec![
+                "video",
+                cast.to_str().unwrap(),
+                "--crop",
+                "-o",
+                "bad5.gif",
+            ],
+        ),
+    ] {
+        let _ = cmd;
+        let mut full_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let out_idx = full_args.iter().position(|s| s == "-o").unwrap() + 1;
+        let output_path = dir.join(&full_args[out_idx]);
+        full_args[out_idx] = output_path.display().to_string();
+        let refs: Vec<&str> = full_args.iter().map(String::as_str).collect();
+        let res = run_cli(&refs, None);
+        assert_failure(&res);
+        assert!(!output_path.exists());
+    }
+    assert_no_temp_files(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 mod fake_ffmpeg {
     use super::*;

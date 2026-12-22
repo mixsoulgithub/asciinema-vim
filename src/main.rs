@@ -4,6 +4,7 @@ mod changes;
 mod complete;
 mod config;
 mod cut;
+mod edit;
 mod inspect;
 mod media;
 mod prompt;
@@ -133,10 +134,16 @@ fn run() -> Result<ExitCode, String> {
         media::run(&raw_args)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if matches!(
+        raw_args.first().map(String::as_str),
+        Some("delete") | Some("cut")
+    ) {
+        return edit::run(&raw_args);
+    }
     let cli = config::parse_cli(&raw_args)?;
     if cli.help {
         println!(
-            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [options]\n       asciinema-vim sheet <cast> -o <out.png|jpg|jpeg|webp> (--at <t>,... | --every <dur>) [options]\n       asciinema-vim doctor [--json]\n       asciinema-vim inspect <cast> [--json] [--frame-gap-ms <MS>]\n       asciinema-vim dump <cast> --at <t>[,<t>...] [--json] [--format json|text|ansi] [--frame-gap-ms <MS>]\n       asciinema-vim diff <cast> --from <t1> --to <t2> [--json] [--limit <N>]\n       asciinema-vim diff <castA> <castB> --at <t> [--json] [--limit <N>]\n       asciinema-vim check <cast> [--json] [--frame-gap-ms <MS>] [--min-fps <F>] [--max-frame-gap-ms <M>] [--max-changed-cells <N>] [--max-to-blank-cells <N>] [--forbid-blank-frames]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
+            "usage: asciinema-vim [flags] <file.cast> [file.cast ...]\n       asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp> [--crop <col,row,cols,rows>] [options]\n       asciinema-vim video <cast> -o <out.mp4|webm|gif> [--crop <col,row,cols,rows>] [options]\n       asciinema-vim sheet <cast> -o <out.png|jpg|jpeg|webp> (--at <t>,... | --every <dur>) [--crop <col,row,cols,rows>] [options]\n       asciinema-vim doctor [--json]\n       asciinema-vim delete <cast> --from <time> --to <time> -o <out.cast> [--json]\n       asciinema-vim cut <cast> --from <time> --to <time> -o <out.cast> [--json]\n       asciinema-vim inspect <cast> [--json] [--frame-gap-ms <MS>]\n       asciinema-vim dump <cast> --at <t>[,<t>...] [--json] [--format json|text|ansi] [--frame-gap-ms <MS>]\n       asciinema-vim diff <cast> --from <t1> --to <t2> [--json] [--limit <N>]\n       asciinema-vim diff <castA> <castB> --at <t> [--json] [--limit <N>]\n       asciinema-vim check <cast> [--json] [--frame-gap-ms <MS>] [--min-fps <F>] [--max-frame-gap-ms <M>] [--max-changed-cells <N>] [--max-to-blank-cells <N>] [--forbid-blank-frames]\n\n  --config <path>       use an explicit config file\n  --no-config           ignore all config files\n  --print-config        print the default config and exit\n  --init-config [path]  write the default config and exit\n  --force               overwrite an existing config with --init-config\n  -V, --version         print version\n  -h, --help            show this help"
         );
         return Ok(ExitCode::SUCCESS);
     }

@@ -123,7 +123,7 @@ pub(crate) fn run_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
         args.at_ms.unwrap_or(0),
         &args.output,
         options,
-        None,
+        args.crop,
         &|| false,
         &mut |_, _| {},
     )?;
@@ -137,6 +137,7 @@ pub(crate) fn run_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
             "height": output.height,
             "at_ms": output.at_ms,
             "duration_ms": output.duration_ms,
+            "crop": super::crop_json(args.crop),
         });
         print_json(&summary)?;
     } else {

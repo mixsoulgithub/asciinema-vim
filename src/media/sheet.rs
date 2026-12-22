@@ -9,10 +9,11 @@ use crate::replay::Replay;
 use crate::timeline::TimelineIndex;
 
 use super::avt_adapter::VtScreen;
+use super::crop::CellRect;
 use super::export::{atomic_write_bytes, format_name, print_json, screenshot_format};
 use super::{
-    build_render_options, next_value, parse_font_families, parse_positive_f32, parse_time_value,
-    set_string_once,
+    build_render_options, crop_json, next_value, parse_cli_crop, parse_font_families,
+    parse_positive_f32, parse_time_value, set_string_once,
 };
 
 pub const DEFAULT_SHEET_COLS: usize = 4;
@@ -31,6 +32,7 @@ pub struct SheetArgs {
     pub to_ms: Option<i64>,
     pub cols: usize,
     pub no_label: bool,
+    pub crop: Option<CellRect>,
     pub theme: Option<String>,
     pub font_size_px: Option<f32>,
     pub font_families: Option<Vec<String>>,
@@ -104,6 +106,7 @@ pub fn parse_sheet_args(args: &[String]) -> Result<SheetArgs, String> {
         to_ms: None,
         cols: DEFAULT_SHEET_COLS,
         no_label: false,
+        crop: None,
         theme: None,
         font_size_px: None,
         font_families: None,
@@ -156,6 +159,13 @@ pub fn parse_sheet_args(args: &[String]) -> Result<SheetArgs, String> {
                 parsed.cols = parse_cols(value)?;
             }
             "--no-label" => parsed.no_label = true,
+            "--crop" => {
+                if parsed.crop.is_some() {
+                    return Err("duplicate option --crop".to_string());
+                }
+                let value = next_value(args, &mut i, "--crop")?;
+                parsed.crop = Some(parse_cli_crop(value)?);
+            }
             "-o" | "--output" => {
                 let value = next_value(args, &mut i, arg)?;
                 if output.is_some() {
@@ -395,11 +405,65 @@ pub(crate) fn sheet_dimensions(
     (width_cells, height_cells, grid_rows)
 }
 
+fn compose_sheet_tile_cells(
+    screen: &VtScreen,
+    base_size: (usize, usize),
+    crop: Option<CellRect>,
+    tile_cols: usize,
+    tile_rows: usize,
+) -> Vec<CellView> {
+    let mut cells = Vec::with_capacity(tile_cols * tile_rows);
+    if let Some(rect) = crop {
+        for row in 0..rect.rows {
+            let src_row = rect.row.saturating_add(row);
+            for col in 0..rect.cols {
+                let src_col = rect.col.saturating_add(col);
+                if src_row < base_size.1 && src_col < base_size.0 {
+                    cells.push(screen.cell(src_row, src_col));
+                } else {
+                    cells.push(CellView::default());
+                }
+            }
+        }
+    } else {
+        for row in 0..base_size.1 {
+            for col in 0..base_size.0 {
+                cells.push(screen.cell(row, col));
+            }
+        }
+    }
+    cells
+}
+
+fn crop_cursor_position(
+    visible: bool,
+    base_col: usize,
+    base_row: usize,
+    crop: Option<CellRect>,
+) -> (bool, usize, usize) {
+    match crop {
+        None => (visible, base_col, base_row),
+        Some(rect) => {
+            if visible
+                && base_row >= rect.row
+                && base_row - rect.row < rect.rows
+                && base_col >= rect.col
+                && base_col - rect.col < rect.cols
+            {
+                (true, base_col - rect.col, base_row - rect.row)
+            } else {
+                (false, 0, 0)
+            }
+        }
+    }
+}
+
 pub(crate) fn render_sheet_bytes(
     cast: &Cast,
     times_ms: &[i64],
     cols: usize,
     no_label: bool,
+    crop: Option<CellRect>,
     options: vt_render::RenderOptions,
 ) -> Result<(vt_render::RgbaFrame, SheetOutput), String> {
     if times_ms.is_empty() {
@@ -416,7 +480,11 @@ pub(crate) fn render_sheet_bytes(
     replay
         .seek_with_index(&cast.events, &cast.header, times_ms[0], Some(&index))
         .map_err(|e| format!("replay error: {}", e))?;
-    let tile_size = replay.vt.size();
+    let base_size = replay.vt.size();
+    let (tile_cols, tile_rows) = match crop {
+        Some(rect) => (rect.cols, rect.rows),
+        None => base_size,
+    };
 
     let mut order: Vec<usize> = (0..times_ms.len()).collect();
     order.sort_by_key(|&i| times_ms[i]);
@@ -427,29 +495,29 @@ pub(crate) fn render_sheet_bytes(
         replay
             .seek_with_index(&cast.events, &cast.header, t, Some(&index))
             .map_err(|e| format!("replay error: {}", e))?;
-        let size = tile_size;
-        let screen = VtScreen::with_canvas(&replay.vt, size.0, size.1);
-        let mut cells = Vec::with_capacity(size.0 * size.1);
-        for row in 0..size.1 {
-            for col in 0..size.0 {
-                cells.push(screen.cell(row, col));
-            }
-        }
+        let scale = base_size;
+        let screen = VtScreen::with_canvas(&replay.vt, scale.0, scale.1);
+        let cells = compose_sheet_tile_cells(&screen, scale, crop, tile_cols, tile_rows);
         let cursor = replay.vt.cursor();
-        let cursor_visible = cursor.visible && size.0 > 0 && size.1 > 0;
-        let mut cursor_col = if cursor_visible {
-            cursor.col.min(size.0 - 1)
+        let cursor_visible = cursor.visible && scale.0 > 0 && scale.1 > 0;
+        let mut base_cursor_col = if cursor_visible {
+            cursor.col.min(scale.0 - 1)
         } else {
             0
         };
-        let cursor_row = if cursor_visible {
-            cursor.row.min(size.1 - 1)
+        let base_cursor_row = if cursor_visible {
+            cursor.row.min(scale.1 - 1)
         } else {
             0
         };
-        if cursor_visible && cells[cursor_row * size.0 + cursor_col].width == 0 && cursor_col > 0 {
-            cursor_col -= 1;
+        if cursor_visible
+            && screen.cell(base_cursor_row, base_cursor_col).width == 0
+            && base_cursor_col > 0
+        {
+            base_cursor_col -= 1;
         }
+        let (cursor_visible, cursor_col, cursor_row) =
+            crop_cursor_position(cursor_visible, base_cursor_col, base_cursor_row, crop);
         tiles[i] = Some(SheetTile {
             cells,
             label: format_duration(t),
@@ -463,7 +531,6 @@ pub(crate) fn render_sheet_bytes(
         .into_iter()
         .map(|tile| tile.expect("every sample tile is populated"))
         .collect();
-    let (tile_cols, tile_rows) = tile_size;
     let screen = SheetScreen::new(tile_cols, tile_rows, cols, no_label, tiles);
     let frame = renderer.render(&screen)?;
     let output = SheetOutput {
@@ -489,7 +556,8 @@ pub fn run_sheet(args: &SheetArgs) -> Result<(), String> {
         args.font_families.as_deref(),
         args.line_height,
     )?;
-    let (frame, output) = render_sheet_bytes(&cast, &times_ms, args.cols, args.no_label, options)?;
+    let (frame, output) =
+        render_sheet_bytes(&cast, &times_ms, args.cols, args.no_label, args.crop, options)?;
     let bytes = vt_render::encode::encode(&frame, format, None)?;
     atomic_write_bytes(&args.output, &bytes)?;
     let format_label = format_name(format);
@@ -502,6 +570,7 @@ pub fn run_sheet(args: &SheetArgs) -> Result<(), String> {
             "cols": output.cols,
             "count": output.times_ms.len(),
             "times_ms": output.times_ms,
+            "crop": crop_json(args.crop),
         });
         print_json(&summary)?;
     } else {
@@ -736,12 +805,130 @@ mod tests {
     }
 
     #[test]
+    fn parse_sheet_crop_and_reject_bad_specs() {
+        let parsed = base_args(&[
+            "a.cast",
+            "--at",
+            "0",
+            "--crop",
+            "1,2,3,4",
+            "-o",
+            "a.png",
+        ]);
+        assert_eq!(
+            parsed.crop,
+            Some(CellRect {
+                col: 1,
+                row: 2,
+                cols: 3,
+                rows: 4
+            })
+        );
+        let default = base_args(&["a.cast", "--at", "0", "-o", "a.png"]);
+        assert_eq!(default.crop, None);
+
+        for list in [
+            vec!["a.cast", "--at", "0", "-o", "a.png", "--crop"],
+            vec![
+                "a.cast", "--at", "0", "-o", "a.png", "--crop", "1,2,3,4", "--crop",
+                "1,2,3,4",
+            ],
+            vec!["a.cast", "--at", "0", "-o", "a.png", "--crop", "1,2,3"],
+            vec!["a.cast", "--at", "0", "-o", "a.png", "--crop", "1,2,0,4"],
+        ] {
+            assert!(parse_sheet_args(&args(&list)).is_err(), "{:?}", list);
+        }
+    }
+
+    #[test]
+    fn crop_tile_extraction_pads_out_of_base_and_maps_cursor() {
+        let mut vt = avt::Vt::builder().size(4, 2).scrollback_limit(0).build();
+        vt.feed_str("ABCD\r\nEFGH");
+        let screen = VtScreen::with_canvas(&vt, 4, 2);
+        let crop = CellRect {
+            col: 2,
+            row: 1,
+            cols: 3,
+            rows: 2,
+        };
+        let cells = compose_sheet_tile_cells(&screen, (4, 2), Some(crop), 3, 2);
+        assert_eq!(cells.len(), 6);
+        assert_eq!(cells[0].ch, 'G');
+        assert_eq!(cells[1].ch, 'H');
+        assert_eq!(cells[2].ch, ' ');
+        assert!(cells[3..].iter().all(|cell| cell.ch == ' ' && cell.width == 1));
+
+        assert_eq!(crop_cursor_position(true, 2, 1, Some(crop)), (true, 0, 0));
+        assert_eq!(crop_cursor_position(true, 4, 1, Some(crop)), (true, 2, 0));
+        assert_eq!(crop_cursor_position(true, 1, 1, Some(crop)), (false, 0, 0));
+        assert_eq!(crop_cursor_position(true, 2, 0, Some(crop)), (false, 0, 0));
+        assert_eq!(crop_cursor_position(false, 2, 1, Some(crop)), (false, 0, 0));
+    }
+
+    #[test]
+    fn cropped_sheet_uses_crop_tile_dimensions_labels_and_layout() {
+        let cast = cast_with(
+            "[0, \"o\", \"ABCDEF\\r\\nGHIJKL\"]\n[0.5, \"o\", \"123456\\r\\n7890ab\"]\n",
+        );
+        let crop = CellRect {
+            col: 1,
+            row: 1,
+            cols: 2,
+            rows: 1,
+        };
+        let options = build_render_options(None, &cast.header, None, None, None).unwrap();
+        let (frame, output) =
+            render_sheet_bytes(&cast, &[0, 500], 2, false, Some(crop), options).unwrap();
+        let (w_cells, h_cells, _) = sheet_dimensions(crop.cols, crop.rows, 2, 2, false);
+        let renderer = vt_render::Renderer::new(
+            build_render_options(None, &cast.header, None, None, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (output.width, output.height),
+            renderer.frame_size(w_cells, h_cells)
+        );
+        assert_eq!((frame.width, frame.height), (output.width, output.height));
+        assert_eq!(output.times_ms, vec![0, 500]);
+
+        let tiles = vec![
+            SheetTile {
+                cells: vec![CellView::new('A'); 2],
+                label: "0.000s".to_string(),
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: false,
+            },
+            SheetTile {
+                cells: vec![CellView::new('B'); 2],
+                label: "1.000s".to_string(),
+                cursor_row: 0,
+                cursor_col: 1,
+                cursor_visible: true,
+            },
+        ];
+        let screen = SheetScreen::new(crop.cols, crop.rows, 2, false, tiles);
+        assert_eq!(screen.cols(), 2 * 2 + 1);
+        assert_eq!(screen.rows(), 2);
+        assert_eq!(screen.cell(0, 0).ch, '0');
+        assert_eq!(screen.cell(0, 1).ch, '.');
+        assert_eq!(screen.cell(0, 2).ch, ' ');
+        assert_eq!(screen.cell(1, 0).ch, 'A');
+        assert_eq!(screen.cell(1, 1).ch, 'A');
+        assert_eq!(screen.cell(1, 2).ch, ' ');
+        assert_eq!(screen.cell(1, 3).ch, 'B');
+        assert_eq!(screen.cell(1, 4).ch, 'B');
+        assert!(screen.cell(1, 4).attrs.inverse);
+        assert!(!screen.cell(1, 3).attrs.inverse);
+    }
+
+    #[test]
     fn render_sheet_respects_resize_canvas_and_formats() {
         let cast =
             cast_with("[0, \"o\", \"AAAAAA\"]\n[0.5, \"r\", \"3x1\"]\n[0.5, \"o\", \"BC\"]\n");
         let options = build_render_options(None, &cast.header, None, None, None).unwrap();
         let (frame, output) =
-            render_sheet_bytes(&cast, &[0, 500, 5000], 2, false, options).unwrap();
+            render_sheet_bytes(&cast, &[0, 500, 5000], 2, false, None, options).unwrap();
         let (tile_cols, tile_rows) = (6usize, 2usize);
         let (w_cells, h_cells, _) = sheet_dimensions(tile_cols, tile_rows, 2, 3, false);
         let renderer = vt_render::Renderer::new(
@@ -762,7 +949,7 @@ mod tests {
 
         // 第一个给定采样时刻决定固定 tile 尺寸(这里 500ms 处已 resize 为 3x1)
         let options = build_render_options(None, &cast.header, None, None, None).unwrap();
-        let (_, ordered) = render_sheet_bytes(&cast, &[500, 0], 2, true, options).unwrap();
+        let (_, ordered) = render_sheet_bytes(&cast, &[500, 0], 2, true, None, options).unwrap();
         let renderer = vt_render::Renderer::new(
             build_render_options(None, &cast.header, None, None, None).unwrap(),
         )

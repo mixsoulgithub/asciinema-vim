@@ -51,7 +51,7 @@ Also in Visual mode, `y` copies the selected segment `(start, end]` into the ses
 
 ## Crop mode
 
-Normal-mode `c` (`crop-box`, interactive-only with no colon command) enters Crop mode. It ignores and clears counts, pauses playback if playing, preserves `current_ms`, and starts `crop_cursor` at the active crop's top-left cell (or `(0,0)` when no crop is active). If the visible cast canvas is empty (zero visible columns or rows), it reports `E: no visible canvas` and stays in Normal mode without pausing. Crop mode is not available from Visual mode; prompt modes treat `c` as ordinary text.
+Normal-mode `c` (`crop-box`, interactive-only with no colon command; the separate `:crop` command queries/sets/clears the active crop without entering Crop mode) enters Crop mode. It ignores and clears counts, pauses playback if playing, preserves `current_ms`, and starts `crop_cursor` at the active crop's top-left cell (or `(0,0)` when no crop is active). If the visible cast canvas is empty (zero visible columns or rows), it reports `E: no visible canvas` and stays in Normal mode without pausing. Crop mode is not available from Visual mode; prompt modes treat `c` as ordinary text.
 
 | Key | Action |
 | --- | --- |
@@ -75,7 +75,7 @@ Mouse capture is enabled only in Crop mode. Only left-button `Down`, `Drag`, and
 
 Leaving Crop mode (confirm, `Esc`, clear, tab switch/close, quit/panic) always disables terminal mouse capture. Normal/Visual/Command/Search modes never enable capture, so native terminal text selection and wheel behavior are unchanged there.
 
-In Crop mode the bottom bar appends a `crop (<col>,<row>)` segment with the candidate dimensions `WxH` when an anchor is set (or `active WxH` when no candidate exists); this segment comes after the speed segment and before search/count segments and follows the same four-space and right-truncation rules. The rendered overlay draws active crops with single-line box characters (`┌ ─ ┐ │ └ ┘`, `■` for 1x1), candidate crops with double-line characters (`╔ ═ ╗ ║ ╚ ╝`, `╬` for 1x1), and the Crop-mode spatial cursor cell as inverse video, clipped to the visible cast canvas. Active crops remain visible after exiting Crop mode until cleared or the tab resets.
+In Crop mode the bottom bar appends a `crop (<col>,<row>)` segment with the candidate dimensions `WxH` when an anchor is set (or `active WxH` when no candidate exists); this segment comes after the speed segment and before search/count segments and follows the same four-space and right-truncation rules. The rendered overlay draws active crops with single-line box outlines (`┌ ─ ┐ │ └ ┘`, `■` for 1x1), candidate crops with double-line outlines (`╔ ═ ╗ ║ ╚ ╝`, `╬` for 1x1), and the Crop-mode spatial cursor cell as inverse video; only boundary cells are drawn, so interior cells remain visible unchanged, clipped to the visible cast canvas. Active crops remain visible after exiting Crop mode until cleared or the tab resets.
 
 ## Count prefix
 
@@ -129,13 +129,17 @@ Any non-digit key consumes and clears the count. `Esc` with a pending count only
 | `tabs` | |
 | `tabclose[!]` | |
 | `e <path>` | |
-| `export-video [--speed <factor>] <path>` | |
-| `export-frame <path>` | |
+| `crop` / `crop <col,row,cols,rows>` / `crop clear` | |
+| `seek <time>` | |
+| `delete <from> <to>` | |
+| `cut <from> <to>` | |
+| `export-video [--speed <factor>] [--crop <col,row,cols,rows>] <path>` | |
+| `export-frame [--crop <col,row,cols,rows>] <path>` | |
 | `:export-cancel` | |
 | `set [option [value]]` | |
 | `speed [factor]` | |
 
-Unknown commands (including interactive-only verbs such as `quick-export`, `crop-box`, `play-toggle`, `info-toggle`, `speed-up`, `speed-down`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`.
+Unknown commands (including interactive-only verbs such as `quick-export`, `crop-box`, `play-toggle`, `info-toggle`, `speed-up`, `speed-down`, `visual-toggle`, `delete-selection`, `cut-selection`, `yank-selection`, `paste-insert`, `paste-overwrite`, `search-prompt`) show `E: unknown command`; malformed or extra arguments show `E: invalid arguments`. `:crop`/`:crop <rect>`/`:crop clear` query/set/clear the active crop with the strict shared `col,row,cols,rows` parser (invalid specs keep the old crop and report a crop parse error), `:seek <time>` pauses and seeks (clamped to `[0, total_ms]`, invalid arguments report `E: invalid arguments`), and `:delete`/`:cut` accept two duration arguments, validate `0 <= from < to <= total_ms` with `invalid range: ...` errors, and otherwise behave exactly like Visual `d`/`D` (including undo/dirty/gaps/current time). All nonempty colon commands exit Visual to Normal; command-completion hints list these commands and `--crop`/`--speed` export options.
 
 ## Global
 
@@ -147,7 +151,7 @@ Unknown commands (including interactive-only verbs such as `quick-export`, `crop
 | `Ctrl+w` | Close current tab (refuses when dirty unless `:tabclose!`) |
 | `Ctrl+C` | Cancel an active export and quit after cleanup/join; otherwise restore the terminal and quit immediately, discarding changes |
 
-Tab switching always returns to Normal mode, clears prompts/completion/counts/messages and Crop-mode temporary state, disables Crop mouse capture, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation, playback, Visual movement, search, yank, Crop mode entry/movement/confirmation/clearing, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands are refused with `E: read-only during export` (quit commands report `E: export in progress`), and starting another export with `E` or `:export-frame`/`:export-video` reports `E: export already running`. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
+Tab switching always returns to Normal mode, clears prompts/completion/counts/messages and Crop-mode temporary state, disables Crop mouse capture, pauses playback, and forces a full redraw. During an active export the workspace is read-only: navigation/seeking (including `:seek`), playback, Visual movement, search, yank, Crop mode entry/movement/confirmation/clearing, `:crop`, `:set`, tab viewing/switching, and `:export-cancel` remain available; editing/saving/closing/quitting commands (including `:delete`/`:cut`) are refused with `E: read-only during export` (quit commands report `E: export in progress`), and starting another export with `E` or `:export-frame`/`:export-video` reports `E: export already running` even when `--crop` is supplied. See [usage.md](usage.md) for tab state isolation, shared register/config, dirty tracking, and quit protection.
 
 ## Gap ladder
 

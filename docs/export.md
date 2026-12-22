@@ -1,6 +1,6 @@
 # Media export
 
-In addition to the CLI `screenshot` and `video` subcommands, the editor supports interactive exports: Normal-mode `E` quick-exports the current frame as `<cast-stem>-<time>.png`, Visual-mode `E` quick-exports the selection as `<cast-stem>-<from>-<to>.mp4` next to the active tab's cast file, and `:export-frame <path>` / `:export-video <path>` export to an explicit path and extension. They render directly from the active tab's in-memory `Cast` (including unsaved gap deletions and pasted segments), apply the active tab's crop rectangle when one is set (see "TUI active crop" below), and use `:w`-independent atomic output via a same-directory temporary file and rename. Export runs in a background worker while the workspace enters read-only mode; `:export-cancel` requests cooperative cancellation. The CLI subcommands and editor commands share the same rendering/encoding core; the editor always builds an in-memory timeline index without touching disk timeline caches, and uses default render options (header theme/fonts/default 15 fps). Quick-export naming, range rules, and overwrite behavior are documented in [usage.md](usage.md#interactive-export).
+In addition to the CLI `screenshot` and `video` subcommands, the editor supports interactive exports: Normal-mode `E` quick-exports the current frame as `<cast-stem>-<time>.png`, Visual-mode `E` quick-exports the selection as `<cast-stem>-<from>-<to>.mp4` next to the active tab's cast file, and `:export-frame [--crop <col,row,cols,rows>] <path>` / `:export-video [--speed <factor>] [--crop <col,row,cols,rows>] <path>` export to an explicit path and extension. They render directly from the active tab's in-memory `Cast` (including unsaved gap deletions and pasted segments), apply the active tab's crop rectangle when one is set unless an explicit `--crop` overrides that task (see "Crop" below), and use `:w`-independent atomic output via a same-directory temporary file and rename. Export runs in a background worker while the workspace enters read-only mode; `:export-cancel` requests cooperative cancellation. The CLI subcommands and editor commands share the same rendering/encoding core; the editor always builds an in-memory timeline index without touching disk timeline caches, and uses default render options (header theme/fonts/default 15 fps). Quick-export naming, range rules, and overwrite behavior are documented in [usage.md](usage.md#interactive-export).
 
 
 `asciinema-vim` can render asciicast v3 recordings to images and videos without the interactive TUI. Rendering uses the native `crates/vt-render` crate (`fontdb`, `swash`, `tiny-skia`); screenshots and GIFs are produced entirely in Rust. Only MP4 and WebM need ffmpeg, and ffmpeg is used solely as an encoder receiving RGBA frames over stdin; it is never used to render terminal frames.
@@ -9,17 +9,20 @@ In addition to the CLI `screenshot` and `video` subcommands, the editor supports
 
 ```text
 asciinema-vim screenshot <cast> --at <time> -o <out.png|jpg|jpeg|webp>
+    [--crop <col,row,cols,rows>]
     [--theme <name>] [--font-size <px>] [--font-family <list>]
     [--line-height <n>] [--json]
 
 asciinema-vim video <cast> -o <out.mp4|webm|gif>
     [--from <time>] [--to <time>] [--fps <n>] [--speed <factor>]
+    [--crop <col,row,cols,rows>]
     [--theme <name>] [--font-size <px>] [--font-family <list>]
     [--line-height <n>] [--ffmpeg <path>] [--json]
 
 asciinema-vim sheet <cast> -o <out.png|jpg|jpeg|webp>
     (--at <t>[,<t>...] | --every <dur>)
     [--from <time>] [--to <time>] [--cols <n>] [--no-label]
+    [--crop <col,row,cols,rows>]
     [--theme <name>] [--font-size <px>] [--font-family <list>]
     [--line-height <n>] [--json]
 
@@ -35,10 +38,13 @@ asciinema-vim video demo.cast --from 5 --to 15 -o clip.gif
 asciinema-vim video demo.cast --from 5 --to 15 --speed 2 -o fast.mp4
 asciinema-vim sheet demo.cast --every 1s --cols 4 -o sheet.png
 asciinema-vim sheet demo.cast --at 0,1,2.5 --cols 2 --no-label -o sheet.webp
+asciinema-vim screenshot demo.cast --at 11.123 --crop 10,3,60,20 -o region.png
+asciinema-vim video demo.cast --from 5 --to 15 --speed 2 --crop 10,3,60,20 -o region.mp4
+asciinema-vim sheet demo.cast --every 1s --crop 10,3,60,20 -o region-sheet.png
 asciinema-vim doctor --json
 ```
 
-The interactive entry point `asciinema-vim [flags] <file.cast>` is unchanged. A subcommand is recognized when the first argument is `screenshot`, `video`, `sheet`, or `doctor`.
+The interactive entry point `asciinema-vim [flags] <file.cast>` is unchanged. A subcommand is recognized when the first argument is `screenshot`, `video`, `sheet`, `doctor`, `delete`, `cut`, or `inspect`/`dump`/`diff`/`check`.
 
 ## Times and range semantics
 
@@ -58,8 +64,11 @@ Time arguments use the same decimal and composite duration parser as the rest of
 
 ## Contact sheet layout
 
+`sheet` renders a contact sheet: one composite PNG/JPG/WebP image containing multiple sampled frames (tiles) of the recording arranged in a grid, with a time label above each tile unless `--no-label` is given.
+
 - `sheet` renders one tile per sampled time using the same `avt` replay and `vt-render` adapter as `screenshot`/`dump`. Each tile renders the complete screen cell grid at that time, with the cursor highlighted when visible, matching the screenshot cell styling.
-- Every tile uses the Vt size of the first sampled time in the requested order as a fixed canvas. Later resizes are cropped to the top-left when larger or padded with default blank cells when smaller, matching the video export policy.
+- Every tile uses the Vt size of the first sampled time in the requested order as a fixed base canvas. Later resizes are cropped to the top-left when larger or padded with default blank cells when smaller, matching the video export policy.
+- With `--crop <col,row,cols,rows>`, each tile extracts the closed cell rectangle `col..col+cols`, `row..row+rows` from its base canvas; cells outside the base canvas are filled with default blank cells. The crop does not change the base canvas size or tile layout coordinates, and the tile's rendered cell size becomes `crop.cols x crop.rows`. Labels are clipped to the cropped tile width, the 1-cell gaps and outer renderer padding stay unchanged, and the final image/JSON `width`/`height` reflect the cropped sheet. Cursor clamping/wide-tail fallback happens on the base canvas first; only a cursor inside the crop is mapped to tile-relative coordinates and highlighted, otherwise that tile hides the cursor.
 - `--cols <n>` defaults to `4` and must be at least `1`. The effective column count is `min(n, count)`, so rows with fewer tiles than `--cols` do not leave empty trailing columns. Tiles are ordered left-to-right, top-to-bottom; the last row is left-aligned.
 - Adjacent tiles are separated by exactly `1` cell column horizontally and `1` cell row vertically.
 - By default each tile has one label row above it containing the sampled time formatted with the standard `format_duration` text, drawn with the same renderer, font, and theme. `--no-label` removes the label row. Labels longer than the tile width are clipped to the tile width.
@@ -82,13 +91,13 @@ With `--json`, stdout contains only one JSON object; without `--json`, stdout co
 Screenshot summary fields:
 
 ```json
-{"output":"frame.png","format":"png","width":784,"height":416,"at_ms":11123,"duration_ms":5000}
+{"output":"frame.png","format":"png","width":784,"height":416,"at_ms":11123,"duration_ms":5000,"crop":null}
 ```
 
 Video summary fields:
 
 ```json
-{"output":"clip.mp4","format":"mp4","width":784,"height":416,"from_ms":5000,"to_ms":15000,"duration_ms":10000,"fps":15,"speed":1.0,"frames":150,"output_duration_ms":10000,"ffmpeg_version":"8.0.1"}
+{"output":"clip.mp4","format":"mp4","width":784,"height":416,"from_ms":5000,"to_ms":15000,"duration_ms":10000,"fps":15,"speed":1.0,"frames":150,"output_duration_ms":10000,"ffmpeg_version":"8.0.1","crop":null}
 ```
 
 `from_ms`/`to_ms`/`duration_ms` describe the source time range (`duration_ms = to_ms - from_ms`) and are not scaled by `--speed`; `speed` is the export factor (`1.0` by default) and is always present. `frames / fps` is the actual output duration, and `output_duration_ms` is `frames * 1000 / fps` rounded to the nearest millisecond. `ffmpeg_version` is the parsed version string for MP4/WebM and `null` for GIF. The human-readable summary also reports speed and output duration. Format names are canonical `png`, `jpg`, `webp`, `gif`, `mp4`, `webm` (a `.jpeg` path reports `jpg`).
@@ -96,10 +105,12 @@ Video summary fields:
 Sheet summary fields:
 
 ```json
-{"output":"sheet.png","format":"png","width":1234,"height":800,"cols":4,"count":8,"times_ms":[0,500,1000,1500,2000,2500,3000,3500]}
+{"output":"sheet.png","format":"png","width":1234,"height":800,"cols":4,"count":8,"times_ms":[0,500,1000,1500,2000,2500,3000,3500],"crop":null}
 ```
 
 `times_ms` lists the effective (clamped) sample times in tile order, `count` is `times_ms.len()`, `cols` is the effective column count (`min(requested --cols, count)`), and `width`/`height` match the encoded image pixels.
+
+All three export summaries include a top-level `crop` field: `null` when `--crop` was not given, otherwise `{"col":<n>,"row":<n>,"cols":<n>,"rows":<n>}`. `--crop` accepts exactly four comma-separated non-negative decimal integers (`col,row,cols,rows`, no whitespace) with `cols >= 1` and `rows >= 1`; invalid values, duplicate `--crop`, and missing values are errors before any output is written. `width`/`height` always reflect the actual cropped output dimensions.
 
 ## Themes
 
@@ -127,11 +138,13 @@ The app-layer adapter (`src/media/avt_adapter.rs`) maps the visible `avt::Vt` sc
 - `screenshot` renders the Vt size at the target time.
 - `video` fixes the canvas to the Vt size of the frame at `from`. If a later resize makes the Vt larger, frames are cropped to the top-left of the fixed canvas; if smaller, the remaining area is filled with default blank cells. Output width and height therefore stay constant for the whole video, which ffmpeg requires. Use separate exports around a resize if the new size should be exported at full size. MP4 and WebM use `yuv420p`, which requires even width and height; when the rendered size is odd, one pixel of terminal background color is padded on the right and/or bottom and the reported output dimensions match the encoded video. GIF keeps the rendered size unchanged.
 
-## TUI active crop
+## Crop
 
-CLI `screenshot`, `video`, and `sheet` always export full frames and have no crop option; their output is unchanged. TUI exports (`E` in Normal or Visual mode, `:export-frame`, `:export-video`) capture the active tab's crop rectangle at task start and only export that closed cell rectangle. Changing or clearing the crop while an export is running does not affect the running task; a new task snapshots the then-current crop. The widget/overlay box characters and Crop-mode spatial cursor are UI-only and never appear in exported pixels.
+CLI `screenshot`, `video`, and `sheet` accept `--crop <col,row,cols,rows>` and share the exact closed-cell crop semantics with TUI exports. TUI exports (`E` in Normal or Visual mode, `:export-frame`, `:export-video`) use the active tab's crop rectangle by default and only export that closed cell rectangle; `:export-frame --crop <rect>` and `:export-video --crop <rect>` override the rectangle for that task only without changing the tab's active crop. In both CLI and TUI, changing or clearing the active crop while an export is running does not affect the running task; a new task snapshots the then-current crop. Explicit CLI `--crop` and TUI export `--crop` are parsed by the same strict `col,row,cols,rows` parser, accept options and paths in any order, and fail before output creation/read-only mode on invalid input. The widget/overlay box characters and Crop-mode spatial cursor are UI-only and never appear in exported pixels.
 
-Interactive video exports snapshot speed at task start as well, just like crop. Visual `E` and `:export-video` without `--speed` use the playback speed at launch; `:export-video --speed <factor>` overrides it explicitly, and `--speed`/path order is arbitrary. Changing playback speed while a task runs affects only future exports. Normal `E` and `:export-frame` never apply speed. Crop and speed combine independently: source sample times are computed first from speed, then each rendered frame is cropped to the active rectangle; output dimensions remain the crop pixel size and frame count/timing follow speed.
+For `screenshot` and `video`, the crop rectangle is applied after rendering: the rendered canvas expands when the crop extends past the Vt, then the closed cell rectangle is cropped to exact pixels (outer renderer padding excluded). For `video`, the rectangle is identical for every frame and combines with `--speed`/`--from`/`--to`/`--fps`/`--ffmpeg`; GIF dimensions are the cropped pixel size and MP4/WebM apply their existing even-dimension padding. For `sheet`, each tile uses the cropped cell rectangle from its fixed base canvas as described under "Contact sheet layout".
+
+Interactive video exports snapshot speed at task start as well, just like crop. Visual `E` and `:export-video` without `--speed` use the playback speed at launch; `:export-video --speed <factor>` overrides it explicitly, and `--speed`/`--crop`/path order is arbitrary. Changing playback speed while a task runs affects only future exports. Normal `E` and `:export-frame` never apply speed. Crop and speed combine independently: source sample times are computed first from speed, then each rendered frame is cropped to the active/override rectangle; output dimensions remain the crop pixel size and frame count/timing follow speed.
 
 Crop coordinates are 0-based cast terminal cells and include the four boundary cells' complete pixels. Using the renderer's actual cell size and padding, the pixel rectangle is computed with rounding:
 
