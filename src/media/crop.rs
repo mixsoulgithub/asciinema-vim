@@ -71,6 +71,7 @@ pub fn rect_from_clamped_corners(
     Some(CellRect::from_corners(c0, r0, c1, r1))
 }
 
+#[allow(dead_code)]
 pub fn clamp_point_to_canvas(
     col: usize,
     row: usize,

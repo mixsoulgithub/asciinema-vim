@@ -1,10 +1,9 @@
-use crate::cast::{Cast, Event};
+use crate::cast::{Cast, Event, FileIdentity, LiveSeed, ParseCheckpoint};
 use crate::complete::{self, CompletionState};
 use crate::config::{self, Config};
 use crate::cut;
 use crate::media::crop::{
-    clamp_point_to_canvas, parse_crop_spec, rect_from_clamped_corners, visible_canvas_size,
-    CellRect, CropOverlay,
+    parse_crop_spec, rect_from_clamped_corners, visible_canvas_size, CellRect, CropOverlay,
 };
 use crate::prompt::{Prompt, PromptEdit, PromptKey};
 use crate::replay::Replay;
@@ -12,17 +11,20 @@ use crate::search;
 use crate::timeline::{self, TimelineIndex};
 use crate::verbs::{self, CountMode, Key as VerbKey, KeyContext, VerbId};
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 const GAP_LADDER_MS: [i64; 6] = [10, 100, 1000, 60_000, 3_600_000, 86_400_000];
 const GAP_LADDER_LABELS: [&str; 6] = ["0.01s", "0.1s", "1s", "1m", "1h", "1d"];
 const SPEED_LEVELS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 const MIN_SPEED: f64 = 0.1;
 const MAX_SPEED: f64 = 16.0;
+const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -58,6 +60,38 @@ struct SearchState {
     hits: Vec<i64>,
 }
 
+#[derive(Debug, Clone)]
+struct LiveTailState {
+    // live 绑定的文件路径;:w 到其他路径不改变该路径
+    path: PathBuf,
+    identity: FileIdentity,
+    expected_len: u64,
+    modified: Option<SystemTime>,
+    offset: usize,
+    hash: u64,
+    checkpoint: ParseCheckpoint,
+    last_check: Option<Instant>,
+    disabled: bool,
+    last_error: Option<String>,
+}
+
+impl LiveTailState {
+    fn from_seed(path: PathBuf, seed: LiveSeed) -> LiveTailState {
+        LiveTailState {
+            path,
+            identity: seed.identity,
+            expected_len: seed.len,
+            modified: seed.modified,
+            offset: seed.offset,
+            hash: seed.hash,
+            checkpoint: seed.checkpoint,
+            last_check: None,
+            disabled: false,
+            last_error: None,
+        }
+    }
+}
+
 struct TabState {
     last_pattern: Option<String>,
     search_state: Option<SearchState>,
@@ -77,6 +111,7 @@ struct TabState {
     hud_enabled: bool,
     hud_stats: Option<Vec<crate::inspect::FrameStat>>,
     crop_rect: Option<CellRect>,
+    live: Option<LiveTailState>,
 }
 
 impl TabState {
@@ -100,6 +135,7 @@ impl TabState {
             hud_enabled: false,
             hud_stats: None,
             crop_rect: None,
+            live: None,
         }
     }
 }
@@ -173,6 +209,9 @@ pub struct App {
     // 仅未经 cut/undo/redo 的磁盘 cast 允许读写时间线缓存
     cache_allowed: bool,
     pub dirty: bool,
+    // 当前活动 tab 的 live tail 状态
+    live: Option<LiveTailState>,
+    live_check_now: bool,
     // 当前活动 tab 的槽为 None,其余槽保存 parked Cast 与文档状态
     tabs: Vec<Option<ParkedTab>>,
     tab_at: usize,
@@ -191,6 +230,12 @@ impl App {
     }
 
     pub fn with_config(cast: &Cast, prefs: Config) -> App {
+        App::with_config_seed(cast, prefs, None)
+    }
+
+    pub fn with_config_seed(cast: &Cast, prefs: Config, seed: Option<LiveSeed>) -> App {
+        let live = seed.map(|seed| LiveTailState::from_seed(cast.path.clone(), seed));
+        let cache_allowed = live.is_none();
         App {
             mode: Mode::Normal,
             command: Prompt::new(':'),
@@ -226,8 +271,10 @@ impl App {
             prefs,
             timeline_generation: 0,
             timeline_index: None,
-            cache_allowed: true,
+            cache_allowed,
             dirty: false,
+            live,
+            live_check_now: false,
             tabs: vec![None],
             tab_at: 0,
             redraw_requested: false,
@@ -414,35 +461,44 @@ impl App {
             return;
         }
         let (cols, rows) = self.crop_canvas_for_host(host_cols, host_rows);
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let (vt_cols, vt_rows) = self.replay.vt.size();
+        let canvas_rows = crate::render::canvas_rows_for_layout(host_rows, self.hud_layout_active());
+        let (x_off, y_off) = crate::render::canvas_origin(vt_cols, vt_rows, host_cols, canvas_rows);
         match kind {
             CropMouseKind::Down => {
-                if col < cols && row < rows {
-                    self.crop_anchor = Some((col, row));
-                    self.crop_cursor = (col, row);
+                if col >= x_off && col < x_off + cols && row >= y_off && row < y_off + rows {
+                    let local_col = col - x_off;
+                    let local_row = row - y_off;
+                    self.crop_anchor = Some((local_col, local_row));
+                    self.crop_cursor = (local_col, local_row);
                 }
             }
             CropMouseKind::Drag => {
                 if self.crop_anchor.is_some() {
-                    if let Some(point) = clamp_point_to_canvas(col, row, cols, rows) {
-                        self.crop_cursor = point;
-                    }
+                    let clamped_col = col.clamp(x_off, x_off + cols - 1);
+                    let clamped_row = row.clamp(y_off, y_off + rows - 1);
+                    self.crop_cursor = (clamped_col - x_off, clamped_row - y_off);
                 }
             }
             CropMouseKind::Up => {
                 if self.crop_anchor.is_some() {
-                    if let Some(point) = clamp_point_to_canvas(col, row, cols, rows) {
-                        self.crop_cursor = point;
-                        if let Some((ac, ar)) = self.crop_anchor {
-                            if let Some(rect) =
-                                rect_from_clamped_corners(cols, rows, point.0, point.1, ac, ar)
-                            {
-                                self.crop_rect = Some(rect);
-                                self.status_message = Some(format!(
-                                    "crop {},{} {}x{}",
-                                    rect.col, rect.row, rect.cols, rect.rows
-                                ));
-                                self.exit_crop();
-                            }
+                    let clamped_col = col.clamp(x_off, x_off + cols - 1);
+                    let clamped_row = row.clamp(y_off, y_off + rows - 1);
+                    let point = (clamped_col - x_off, clamped_row - y_off);
+                    self.crop_cursor = point;
+                    if let Some((ac, ar)) = self.crop_anchor {
+                        if let Some(rect) =
+                            rect_from_clamped_corners(cols, rows, point.0, point.1, ac, ar)
+                        {
+                            self.crop_rect = Some(rect);
+                            self.status_message = Some(format!(
+                                "crop {},{} {}x{}",
+                                rect.col, rect.row, rect.cols, rect.rows
+                            ));
+                            self.exit_crop();
                         }
                     }
                 }
@@ -562,6 +618,259 @@ impl App {
         if self.export_pending_exit {
             self.export_pending_exit = false;
             self.exit = true;
+        }
+    }
+
+    fn live_clean(&self) -> bool {
+        !self.dirty
+            && self.gaps.is_empty()
+            && self.undo_stack.is_empty()
+            && self.redo_stack.is_empty()
+    }
+
+    pub fn poll_live(&mut self, cast: &mut Cast, now: Instant) {
+        let force = std::mem::replace(&mut self.live_check_now, false);
+        let Some(mut live) = self.live.take() else {
+            return;
+        };
+        self.poll_live_inner(cast, &mut live, now, force);
+        self.live = Some(live);
+    }
+
+    fn poll_live_inner(
+        &mut self,
+        cast: &mut Cast,
+        live: &mut LiveTailState,
+        now: Instant,
+        force: bool,
+    ) {
+        if live.disabled {
+            return;
+        }
+        if !force {
+            if let Some(last) = live.last_check {
+                if now.saturating_duration_since(last) < LIVE_POLL_INTERVAL {
+                    return;
+                }
+            }
+        }
+        live.last_check = Some(now);
+        let meta = match std::fs::metadata(&live.path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                live.disabled = true;
+                live.last_error = Some("cannot stat file".to_string());
+                self.message = Some("live stopped: cannot stat file".to_string());
+                return;
+            }
+        };
+        let new_identity = FileIdentity::from_metadata(&meta);
+        let new_len = meta.len();
+        let new_modified = meta.modified().ok();
+        let mtime_changed = new_modified != live.modified;
+        let len_changed = new_len != live.expected_len;
+        if live.identity.is_replaced(&new_identity) || new_len < live.offset as u64 {
+            self.handle_live_rewrite(cast, live, now);
+            return;
+        }
+        if !len_changed && !mtime_changed {
+            live.identity = new_identity;
+            return;
+        }
+        match live_header_matches(&live.path, &cast.header.raw) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.handle_live_rewrite(cast, live, now);
+                return;
+            }
+            Err(_) => {
+                self.stop_live_read_error(live);
+                return;
+            }
+        }
+        if new_len == live.expected_len {
+            match live_prefix_hash_matches(&live.path, live.offset, live.hash) {
+                Ok(true) => {
+                    live.modified = new_modified;
+                    live.identity = new_identity;
+                    return;
+                }
+                Ok(false) => {
+                    self.handle_live_rewrite(cast, live, now);
+                    return;
+                }
+                Err(_) => {
+                    self.stop_live_read_error(live);
+                    return;
+                }
+            }
+        }
+        if new_len < live.expected_len {
+            // 只缩短了未消费的不完整尾行
+            if self.live_clean() {
+                if let Ok(bytes) = read_file_from(&live.path, live.offset) {
+                    let expected_tail = new_len.saturating_sub(live.offset as u64);
+                    if bytes.len() as u64 == expected_tail {
+                        cast.recovered = cast.live_tail_recovered(&live.checkpoint, &bytes);
+                    }
+                }
+            }
+            live.expected_len = new_len;
+            live.modified = new_modified;
+            live.identity = new_identity;
+            return;
+        }
+        // 文件增长:非干净 tab 停止跟随并保留内存内容
+        if !self.live_clean() {
+            live.disabled = true;
+            live.last_error = Some("edited tab".to_string());
+            self.status_message = Some("live paused: edited tab".to_string());
+            return;
+        }
+        let bytes = match read_file_from(&live.path, live.offset) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.stop_live_read_error(live);
+                return;
+            }
+        };
+        let mut start = 0usize;
+        if !live.checkpoint.ends_with_newline {
+            if bytes.starts_with(b"\n") {
+                start = 1;
+            } else if bytes.starts_with(b"\r\n") {
+                start = 2;
+            } else if bytes.as_slice() == b"\r" {
+                live.expected_len = live.offset as u64 + bytes.len() as u64;
+                live.modified = new_modified;
+                live.identity = new_identity;
+                return;
+            } else {
+                self.handle_live_rewrite(cast, live, now);
+                return;
+            }
+            live.offset += start;
+            live.hash = crate::cast::fnv1a_update(live.hash, &bytes[..start]);
+            live.checkpoint.ends_with_newline = true;
+        }
+        let rest = &bytes[start..];
+        let new_file_end = live.offset as u64 + rest.len() as u64;
+        let complete_len = match rest.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => pos + 1,
+            None => {
+                cast.recovered = cast.live_tail_recovered(&live.checkpoint, rest);
+                live.expected_len = new_file_end;
+                live.modified = new_modified;
+                live.identity = new_identity;
+                return;
+            }
+        };
+        let complete = &rest[..complete_len];
+        let batch = match cast.preview_live_lines(&live.checkpoint, complete) {
+            Ok(batch) => batch,
+            Err(err) => {
+                live.disabled = true;
+                live.last_error = Some(err.clone());
+                self.message = Some(format!("live reload failed: {}", err));
+                return;
+            }
+        };
+        let old_total = self.total_ms;
+        let old_current = self.current_ms;
+        let jump = !self.playing && self.mode == Mode::Normal && old_current >= old_total;
+        let reseek = batch.events.iter().any(|event| event.t_ms <= old_current);
+        cast.events.extend(batch.events);
+        cast.trailing_comments = batch.trailing_comments;
+        cast.recovered =
+            cast.live_tail_recovered(&batch.checkpoint, &rest[complete_len..]);
+        live.checkpoint = batch.checkpoint;
+        live.offset += batch.parsed_bytes;
+        live.expected_len = live.offset as u64 + (rest.len() - batch.parsed_bytes) as u64;
+        live.hash = crate::cast::fnv1a_update(live.hash, complete);
+        live.modified = new_modified;
+        live.identity = new_identity;
+        self.total_ms = cast.total_ms();
+        self.invalidate_timeline();
+        self.cache_allowed = false;
+        self.search_state = None;
+        self.hud_stats = None;
+        if jump {
+            self.current_ms = self.total_ms;
+            if let Err(err) = self.replay.seek(&cast.events, &cast.header, self.current_ms) {
+                live.disabled = true;
+                live.last_error = Some(err.clone());
+                self.message = Some(format!("live reload failed: {}", err));
+                return;
+            }
+            self.redraw_requested = true;
+        } else if reseek {
+            self.current_ms = self.current_ms.clamp(0, self.total_ms);
+            if let Err(err) = self.replay.seek(&cast.events, &cast.header, self.current_ms) {
+                live.disabled = true;
+                live.last_error = Some(err.clone());
+                self.message = Some(format!("live reload failed: {}", err));
+            }
+        }
+    }
+
+    fn stop_live_read_error(&mut self, live: &mut LiveTailState) {
+        live.disabled = true;
+        live.last_error = Some("cannot read file".to_string());
+        self.message = Some("live stopped: cannot read file".to_string());
+    }
+
+    fn handle_live_rewrite(&mut self, cast: &mut Cast, live: &mut LiveTailState, now: Instant) {
+        if !self.live_clean() {
+            live.disabled = true;
+            live.last_error = Some("edited tab".to_string());
+            self.status_message = Some("live paused: edited tab".to_string());
+            return;
+        }
+        match Cast::load_live(&live.path) {
+            Ok((loaded, seed)) => {
+                cast.header = loaded.header;
+                cast.events = loaded.events;
+                cast.trailing_comments = loaded.trailing_comments;
+                cast.recovered = loaded.recovered;
+                cast.from_disk = true;
+                // cast.path 保持不变,不因 live 重载改写 :w 设置的路径
+                self.total_ms = cast.total_ms();
+                self.current_ms = self.current_ms.clamp(0, self.total_ms);
+                self.visual_anchor_ms = self.visual_anchor_ms.clamp(0, self.total_ms);
+                self.cursor_ms = self.cursor_ms.clamp(0, self.total_ms);
+                self.dirty = false;
+                self.invalidate_timeline();
+                self.cache_allowed = false;
+                self.search_state = None;
+                self.hud_stats = None;
+                self.replay.reset(&cast.header);
+                if let Err(err) = self.replay.seek(&cast.events, &cast.header, self.current_ms) {
+                    live.disabled = true;
+                    live.last_error = Some(err.clone());
+                    self.message = Some(format!("live reload failed: {}", err));
+                    return;
+                }
+                if self.playing {
+                    self.play_anchor_ms = self.current_ms;
+                    self.anchor_instant = Some(now);
+                } else {
+                    self.anchor_instant = None;
+                }
+                live.identity = seed.identity;
+                live.expected_len = seed.len;
+                live.modified = seed.modified;
+                live.offset = seed.offset;
+                live.hash = seed.hash;
+                live.checkpoint = seed.checkpoint;
+                live.disabled = false;
+                live.last_error = None;
+                self.redraw_requested = true;
+            }
+            Err(err) => {
+                live.disabled = true;
+                live.last_error = Some(err.clone());
+                self.message = Some(format!("live reload failed: {}", err));
+            }
         }
     }
 
@@ -807,6 +1116,7 @@ impl App {
             hud_enabled: std::mem::replace(&mut self.hud_enabled, false),
             hud_stats: self.hud_stats.take(),
             crop_rect: self.crop_rect.take(),
+            live: self.live.take(),
         }
     }
 
@@ -829,6 +1139,9 @@ impl App {
         self.hud_enabled = state.hud_enabled;
         self.hud_stats = state.hud_stats;
         self.crop_rect = state.crop_rect;
+        self.live = state.live;
+        // 切为 active 后立即检查一次 live
+        self.live_check_now = self.live.is_some();
         // 切换 tab 时折叠所有临时 UI 状态并暂停播放
         self.playing = false;
         self.anchor_instant = None;
@@ -846,13 +1159,32 @@ impl App {
         self.command_from_visual = false;
     }
 
+    #[allow(dead_code)]
     pub fn add_parked_tab(&mut self, cast: Cast) {
-        let state = TabState::fresh(&cast);
+        self.add_parked_tab_live(cast, None);
+    }
+
+    pub fn add_parked_tab_live(&mut self, cast: Cast, seed: Option<LiveSeed>) {
+        let mut state = TabState::fresh(&cast);
+        let live = seed.map(|seed| LiveTailState::from_seed(cast.path.clone(), seed));
+        if live.is_some() {
+            state.cache_allowed = false;
+        }
+        state.live = live;
         self.tabs.push(Some(ParkedTab { cast, state }));
     }
 
-    fn push_new_tab(&mut self, cast: &mut Cast, new_cast: Cast) -> Result<(), String> {
-        let state = TabState::fresh(&new_cast);
+    fn push_new_tab(
+        &mut self,
+        cast: &mut Cast,
+        new_cast: Cast,
+        live: Option<LiveTailState>,
+    ) -> Result<(), String> {
+        let mut state = TabState::fresh(&new_cast);
+        if live.is_some() {
+            state.cache_allowed = false;
+        }
+        state.live = live;
         let old_state = self.take_active_state();
         let old_cast = std::mem::replace(cast, new_cast);
         self.tabs[self.tab_at] = Some(ParkedTab {
@@ -928,8 +1260,10 @@ impl App {
         if let Some(index) = self.tab_of_path(cast, &path) {
             return self.switch_tab(cast, index);
         }
-        let new_cast = if path.exists() {
-            Cast::load(&path)?
+        let (new_cast, live) = if path.exists() {
+            let (loaded, seed) = Cast::load_live(&path)?;
+            let live = LiveTailState::from_seed(loaded.path.clone(), seed);
+            (loaded, Some(live))
         } else {
             let parent = path
                 .parent()
@@ -941,9 +1275,9 @@ impl App {
                     parent.display()
                 ));
             }
-            Cast::scratch(path)
+            (Cast::scratch(path), None)
         };
-        self.push_new_tab(cast, new_cast)
+        self.push_new_tab(cast, new_cast, live)
     }
 
     fn close_tab(&mut self, cast: &mut Cast, force: bool) -> Result<Option<Action>, String> {
@@ -1348,7 +1682,7 @@ impl App {
                     return Ok(Action::Continue);
                 }
                 let scratch = Cast::scratch(PathBuf::new());
-                self.push_new_tab(cast, scratch)?;
+                self.push_new_tab(cast, scratch, None)?;
                 return Ok(Action::Continue);
             }
             KeyCodeLike::CtrlN => {
@@ -1995,7 +2329,7 @@ impl App {
                         match args.as_slice() {
                             [] => {
                                 let scratch = Cast::scratch(PathBuf::new());
-                                if let Err(e) = self.push_new_tab(cast, scratch) {
+                                if let Err(e) = self.push_new_tab(cast, scratch, None) {
                                     self.message = Some(e);
                                 }
                             }
@@ -2387,6 +2721,50 @@ fn canonical_key(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     }
+}
+
+fn read_file_from(path: &Path, offset: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset as u64))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn live_header_matches(path: &Path, raw: &str) -> std::io::Result<bool> {
+    let expected = raw.as_bytes();
+    let mut file = File::open(path)?;
+    let mut probe = vec![0u8; expected.len() + 2];
+    let mut read = 0usize;
+    while read < probe.len() {
+        let n = file.read(&mut probe[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    let buf = &probe[..read];
+    if buf.len() < expected.len() || &buf[..expected.len()] != expected {
+        return Ok(false);
+    }
+    Ok(matches!(
+        buf.get(expected.len()),
+        None | Some(b'\n') | Some(b'\r')
+    ))
+}
+
+fn live_prefix_hash_matches(
+    path: &Path,
+    prefix_len: usize,
+    expected_hash: u64,
+) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; prefix_len];
+    if prefix_len > 0 {
+        file.read_exact(&mut buf)?;
+    }
+    let hash = crate::cast::fnv1a_update(crate::cast::FNV_OFFSET, &buf);
+    Ok(hash == expected_hash)
 }
 
 fn save_cast_to(cast: &mut Cast, new_path: Option<&str>) -> Result<(), String> {
@@ -6255,11 +6633,11 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('c'));
 
         // Down 在画布外:不设置 anchor,之后 Up/Drag 忽略
-        app.handle_crop_mouse(CropMouseKind::Down, 20, 0, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Down, 20, 0, 10, 6);
         assert_eq!(app.crop_anchor, None);
-        app.handle_crop_mouse(CropMouseKind::Up, 2, 2, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Up, 2, 2, 10, 6);
         assert_eq!(app.mode, Mode::Crop);
-        app.handle_crop_mouse(CropMouseKind::Drag, 2, 2, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Drag, 2, 2, 10, 6);
         assert_eq!(app.crop_cursor, (0, 0));
 
         // 底栏/非画布行视为画布外
@@ -6269,13 +6647,13 @@ mod tests {
         app.set_viewport(10, 24);
 
         // 正常 Down/Drag/Up,Up 越界 clamp 到可见画布
-        app.handle_crop_mouse(CropMouseKind::Down, 2, 1, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Down, 2, 1, 10, 6);
         assert_eq!(app.crop_anchor, Some((2, 1)));
         assert_eq!(app.crop_cursor, (2, 1));
-        app.handle_crop_mouse(CropMouseKind::Drag, 5, 3, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Drag, 5, 3, 10, 6);
         assert_eq!(app.crop_cursor, (5, 3));
         assert_eq!(app.crop_anchor, Some((2, 1)));
-        app.handle_crop_mouse(CropMouseKind::Up, 99, 99, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Up, 99, 99, 10, 6);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(
             app.crop_rect,
@@ -6293,9 +6671,9 @@ mod tests {
         press(&mut app, &mut cast, KeyCodeLike::Char('c'));
         assert_eq!(app.crop_cursor, (2, 1));
         press(&mut app, &mut cast, KeyCodeLike::Char(' '));
-        app.handle_crop_mouse(CropMouseKind::Drag, 4, 2, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Drag, 4, 2, 10, 6);
         assert_eq!(app.crop_cursor, (4, 2));
-        app.handle_crop_mouse(CropMouseKind::Up, 4, 2, 80, 24);
+        app.handle_crop_mouse(CropMouseKind::Up, 4, 2, 10, 6);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(
             app.crop_rect,
@@ -7317,5 +7695,659 @@ mod tests {
         assert_ne!(after, before);
         // 删除区间起始清屏,首帧 cells 变为 0
         assert!(after.contains("cells 0"), "line={}", after);
+    }
+
+    fn live_header() -> &'static str {
+        "{\"version\":3,\"term\":{\"cols\":10,\"rows\":3}}"
+    }
+
+    fn live_file(tag: &str, body: &str) -> PathBuf {
+        let path = temp_path(tag).with_extension("cast");
+        std::fs::write(&path, format!("{}\n{}", live_header(), body)).unwrap();
+        path
+    }
+
+    fn open_live_app(path: &Path) -> (Cast, App) {
+        let (cast, seed) = Cast::load_live(path).unwrap();
+        let app = App::with_config_seed(&cast, Config::default(), Some(seed));
+        (cast, app)
+    }
+
+    fn append_live(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    fn live_time(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    fn vt_text(app: &App) -> Vec<String> {
+        crate::replay::row_text_of_vt(&app.replay.vt)
+    }
+
+    #[test]
+    fn crop_mouse_flow_uses_centered_canvas_and_hud_offset() {
+        let mut cast = crop_cast();
+        let mut app = App::new(&cast);
+        app.set_viewport(80, 24);
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        // 10x4 cast 在 80x24 宿主:canvas_rows=22,origin=(35,9)
+        app.handle_crop_mouse(CropMouseKind::Down, 34, 9, 80, 24);
+        assert_eq!(app.crop_anchor, None);
+        app.handle_crop_mouse(CropMouseKind::Down, 35, 8, 80, 24);
+        assert_eq!(app.crop_anchor, None);
+        app.handle_crop_mouse(CropMouseKind::Down, 45, 9, 80, 24);
+        assert_eq!(app.crop_anchor, None);
+
+        app.handle_crop_mouse(CropMouseKind::Down, 35, 9, 80, 24);
+        assert_eq!(app.crop_anchor, Some((0, 0)));
+        assert_eq!(app.crop_cursor, (0, 0));
+        app.handle_crop_mouse(CropMouseKind::Drag, 1, 1, 80, 24);
+        assert_eq!(app.crop_cursor, (0, 0));
+        app.handle_crop_mouse(CropMouseKind::Drag, 99, 99, 80, 24);
+        assert_eq!(app.crop_cursor, (9, 3));
+        app.handle_crop_mouse(CropMouseKind::Up, 99, 99, 80, 24);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.crop_rect,
+            Some(CellRect {
+                col: 0,
+                row: 0,
+                cols: 10,
+                rows: 4
+            })
+        );
+
+        // 开启 HUD 后 canvas_rows=21,垂直 origin 变为 8
+        press(&mut app, &mut cast, KeyCodeLike::Char('i'));
+        assert!(app.hud_enabled);
+        press(&mut app, &mut cast, KeyCodeLike::Char('c'));
+        app.handle_crop_mouse(CropMouseKind::Down, 35, 7, 80, 24);
+        assert_eq!(app.crop_anchor, None);
+        app.handle_crop_mouse(CropMouseKind::Down, 35, 8, 80, 24);
+        assert_eq!(app.crop_anchor, Some((0, 0)));
+    }
+
+    #[test]
+    fn live_tail_jumps_at_paused_end_keeps_lookback_and_playing() {
+        let path = live_file("live_jump", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        assert_eq!(app.current_ms, 1000);
+
+        // 暂停 Normal 停在旧末尾:追加后跳到新末尾
+        append_live(&path, b"[1.0, \"o\", \"B\"]\n");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 2000);
+        assert!(vt_text(&app)[0].contains("AB"), "{:?}", vt_text(&app));
+
+        // 回看旧位置:保持当前位置与画面,只增长 total
+        app.seek_to(&cast, 1500, base).unwrap();
+        let applied_before = app.replay.applied;
+        append_live(&path, b"[0.5, \"o\", \"C\"]\n");
+        app.poll_live(&mut cast, live_time(base, 300));
+        assert_eq!(cast.events.len(), 3);
+        assert_eq!(app.total_ms, 2500);
+        assert_eq!(app.current_ms, 1500);
+        assert_eq!(app.replay.applied, applied_before);
+        assert!(vt_text(&app)[0].contains('A'));
+        assert!(!vt_text(&app)[0].contains('C'));
+
+        // 播放中追加不强制跳转,后续 tick 到达新时长
+        app.pause();
+        app.playing = true;
+        app.play_anchor_ms = 1500;
+        app.anchor_instant = Some(base);
+        append_live(&path, b"[0.5, \"o\", \"D\"]\n");
+        app.poll_live(&mut cast, live_time(base, 600));
+        assert_eq!(app.total_ms, 3000);
+        assert_eq!(app.current_ms, 1500);
+        assert!(app.playing);
+        app.tick(&cast, live_time(base, 1500)).unwrap();
+        assert_eq!(app.current_ms, 3000);
+        assert!(vt_text(&app)[0].contains('D'));
+        assert!(!app.playing);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_does_not_move_in_non_normal_modes() {
+        for (index, key) in ['v', 'c', ':', '/'].into_iter().enumerate() {
+            let path = live_file(
+                &format!("live_mode_{}", index),
+                "[1.0, \"o\", \"A\"]\n",
+            );
+            let (mut cast, mut app) = open_live_app(&path);
+            let base = Instant::now();
+            press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+            press(&mut app, &mut cast, KeyCodeLike::Char(key));
+            let mode = app.mode.clone();
+            let current = app.current_ms;
+            let anchor = app.visual_anchor_ms;
+            let cursor = app.cursor_ms;
+            let crop_cursor = app.crop_cursor;
+            let applied = app.replay.applied;
+
+            append_live(&path, b"[1.0, \"o\", \"B\"]\n");
+            app.poll_live(&mut cast, base);
+            assert_eq!(cast.events.len(), 2);
+            assert_eq!(app.total_ms, 2000);
+            assert_eq!(app.current_ms, current);
+            assert_eq!(app.mode, mode);
+            assert_eq!(app.visual_anchor_ms, anchor);
+            assert_eq!(app.cursor_ms, cursor);
+            assert_eq!(app.crop_cursor, crop_cursor);
+            assert_eq!(app.replay.applied, applied);
+            assert!(!app.playing);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn live_tail_reseeks_when_appended_event_is_at_or_before_current() {
+        let path = live_file("live_reseek", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        press(&mut app, &mut cast, KeyCodeLike::Char('v'));
+        assert_eq!(app.mode, Mode::Visual);
+        assert_eq!(app.current_ms, 1000);
+
+        // 同时间戳事件 <= current:不追尾跳转但重放 seek 更新当前帧
+        append_live(&path, b"[0, \"o\", \"B\"]\n");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(app.total_ms, 1000);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.cursor_ms, 1000);
+        assert_eq!(app.replay.applied, 2);
+        assert!(vt_text(&app)[0].contains("AB"));
+
+        // 纯未来事件不重放,屏幕保持不变
+        append_live(&path, b"[1.0, \"o\", \"C\"]\n");
+        app.poll_live(&mut cast, live_time(base, 300));
+        assert_eq!(cast.events.len(), 3);
+        assert_eq!(app.total_ms, 2000);
+        assert_eq!(app.current_ms, 1000);
+        assert_eq!(app.cursor_ms, 1000);
+        assert_eq!(app.replay.applied, 2);
+        assert!(vt_text(&app)[0].contains("AB"));
+        assert!(!vt_text(&app)[0].contains('C'));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_rejects_growth_on_non_clean_tabs() {
+        for case in 0..4 {
+            let path = live_file(
+                &format!("live_non_clean_{}", case),
+                "[1.0, \"o\", \"A\"]\n",
+            );
+            let (mut cast, mut app) = open_live_app(&path);
+            let base = Instant::now();
+            press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+            let events_before = cast.events.clone();
+            let current_before = app.current_ms;
+            match case {
+                0 => app.dirty = true,
+                1 => app.gaps = vec![(0, 100)],
+                2 => app.undo_stack.push(UndoState {
+                    events: Vec::new(),
+                    gaps: Vec::new(),
+                }),
+                _ => app.redo_stack.push(UndoState {
+                    events: Vec::new(),
+                    gaps: Vec::new(),
+                }),
+            }
+            append_live(&path, b"[1.0, \"o\", \"B\"]\n");
+            app.poll_live(&mut cast, base);
+            assert_eq!(cast.events, events_before);
+            assert_eq!(app.current_ms, current_before);
+            assert_eq!(app.gaps, if case == 1 { vec![(0, 100)] } else { Vec::new() });
+            let live = app.live.as_ref().unwrap();
+            assert!(live.disabled);
+            assert_eq!(live.last_error.as_deref(), Some("edited tab"));
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("live paused: edited tab")
+            );
+            assert!(app.message.is_none());
+
+            // 已禁用后不再读取或重复提示
+            app.status_message = None;
+            append_live(&path, b"[1.0, \"o\", \"C\"]\n");
+            app.poll_live(&mut cast, live_time(base, 300));
+            assert_eq!(cast.events, events_before);
+            assert!(app.status_message.is_none());
+            assert!(app.message.is_none());
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // crop、speed、register、HUD 不影响 live 资格
+        let path = live_file("live_clean_periph", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        let crop = CellRect {
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 2,
+        };
+        app.crop_rect = Some(crop);
+        app.playback_speed = 2.0;
+        app.register = Some(crate::cut::Segment {
+            duration_ms: 0,
+            start_state: crate::cut::FrameState {
+                cols: 10,
+                rows: 3,
+                dump: String::new(),
+            },
+            end_state: crate::cut::FrameState {
+                cols: 10,
+                rows: 3,
+                dump: String::new(),
+            },
+            events: Vec::new(),
+        });
+        app.hud_enabled = true;
+        app.hud_stats = Some(Vec::new());
+        append_live(&path, b"[1.0, \"o\", \"B\"]\n");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 2);
+        assert!(!app.live.as_ref().unwrap().disabled);
+        assert_eq!(app.current_ms, 2000);
+        assert_eq!(app.crop_rect, Some(crop));
+        assert_eq!(app.playback_speed, 2.0);
+        assert!(app.register.is_some());
+        assert!(app.hud_enabled);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_invalidates_derived_state_and_disables_cache() {
+        let path = live_file("live_invalidate", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        app.last_pattern = Some("A".to_string());
+        app.search_state = Some(SearchState { hits: vec![1000] });
+        app.hud_stats = Some(Vec::new());
+        let _ = app.ensure_index(&cast).unwrap();
+        assert!(app.timeline_index.is_some());
+        assert!(!app.cache_allowed);
+
+        append_live(&path, b"[1.0, \"o\", \"B\"]\n");
+        app.poll_live(&mut cast, base);
+        assert!(app.timeline_index.is_none());
+        assert!(app.hud_stats.is_none());
+        assert!(app.search_state.is_none());
+        assert_eq!(app.last_pattern.as_deref(), Some("A"));
+        assert!(!app.cache_allowed);
+        assert!(!app.live.as_ref().unwrap().disabled);
+
+        let index = app.ensure_index(&cast).unwrap();
+        assert!(!index.change_times.is_empty());
+        assert!(app.timeline_index.is_some());
+        assert!(!app.cache_allowed);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_throttles_and_defers_partial_utf8_tail() {
+        let path = live_file("live_poll", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        app.poll_live(&mut cast, base);
+        assert_eq!(app.live.as_ref().unwrap().last_check, Some(base));
+        let initial_len = app.live.as_ref().unwrap().offset;
+
+        let line = b"[0.5, \"o\", \"\xe4\xb8\xad\"]\n";
+        let split = line.iter().position(|&b| b == 0xe4).unwrap() + 1;
+        append_live(&path, &line[..split]);
+
+        // 200ms 节流内不读文件
+        app.poll_live(&mut cast, live_time(base, 100));
+        assert_eq!(app.live.as_ref().unwrap().last_check, Some(base));
+        assert_eq!(cast.events.len(), 1);
+
+        // 节流后读取不完整尾行,但不消费也不报错
+        app.poll_live(&mut cast, live_time(base, 200));
+        assert_eq!(cast.events.len(), 1);
+        assert_eq!(app.live.as_ref().unwrap().offset, initial_len);
+        assert!(app.message.is_none());
+
+        // 补齐多字节字符与换行后整行解析一次
+        append_live(&path, &line[split..]);
+        app.poll_live(&mut cast, live_time(base, 400));
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(cast.events[1].data.as_ref(), "中");
+        assert_eq!(app.total_ms, 1500);
+        assert!(app.message.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_parse_error_disables_once_without_partial_apply() {
+        let path = live_file("live_parse_err", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        let events_before = cast.events.clone();
+        let offset_before = app.live.as_ref().unwrap().offset;
+
+        append_live(
+            &path,
+            b"[0.5, \"o\", \"B\"]\nnot json\n[0.5, \"o\", \"C\"]\n",
+        );
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events, events_before);
+        assert_eq!(app.total_ms, 1000);
+        assert_eq!(app.live.as_ref().unwrap().offset, offset_before);
+        assert!(app.live.as_ref().unwrap().disabled);
+        let message = app.message.clone().unwrap();
+        assert!(message.starts_with("live reload failed: line 4:"), "{}", message);
+
+        app.message = None;
+        append_live(&path, b"[0.5, \"o\", \"D\"]\n");
+        app.poll_live(&mut cast, live_time(base, 300));
+        assert_eq!(cast.events, events_before);
+        assert!(app.message.is_none());
+        assert!(app.live.as_ref().unwrap().disabled);
+        let _ = std::fs::remove_file(&path);
+
+        // 无换行的非法尾行先延迟,出现换行后才整批失败并禁用
+        let path = live_file("live_parse_err_tail", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        append_live(&path, b"bad");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 1);
+        assert!(!app.live.as_ref().unwrap().disabled);
+        assert!(app.message.is_none());
+        append_live(&path, b"\n");
+        app.poll_live(&mut cast, live_time(base, 300));
+        assert_eq!(cast.events.len(), 1);
+        assert!(app.live.as_ref().unwrap().disabled);
+        let message = app.message.clone().unwrap();
+        assert!(message.starts_with("live reload failed: line 3:"), "{}", message);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_completes_initial_recovered_tail_once() {
+        let path = temp_path("live_recover_init").with_extension("cast");
+        let prefix = format!("{}\n[0.5, \"o\", \"A\"]\n", live_header());
+        let tail = "[1.0, \"o\", \"B";
+        std::fs::write(&path, format!("{}{}", prefix, tail)).unwrap();
+        let (mut cast, mut app) = open_live_app(&path);
+        assert_eq!(cast.events.len(), 1);
+        assert!(cast.recovered.is_some());
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("recovered:"));
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        assert_eq!(app.current_ms, 500);
+
+        append_live(&path, b"\"]\n[0, \"x\", \"0\"]\n");
+        app.poll_live(&mut cast, base);
+        let data: Vec<&str> = cast.events.iter().map(|e| e.data.as_ref()).collect();
+        assert_eq!(data, vec!["A", "B", "0"]);
+        assert_eq!(data.iter().filter(|&&d| d == "B").count(), 1);
+        assert_eq!(cast.events[1].t_ms, 1500);
+        assert_eq!(app.total_ms, 1500);
+        assert_eq!(app.current_ms, 1500);
+        assert!(cast.recovered.is_none());
+        assert!(app.message.is_none());
+        let _ = std::fs::remove_file(&path);
+
+        // 初始末尾事件无换行:后续补上的换行作为该行终止符而非空行
+        let path = temp_path("live_no_nl_cont").with_extension("cast");
+        std::fs::write(
+            &path,
+            format!("{}\n[0.5, \"o\", \"A\"]", live_header()),
+        )
+        .unwrap();
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        append_live(&path, b"\n[0.5, \"o\", \"B\"]\n");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(cast.events[1].data.as_ref(), "B");
+        assert_eq!(app.total_ms, 1000);
+        assert_eq!(app.current_ms, 1000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_clean_rewrite_reloads_and_non_clean_stops() {
+        // 截断/缩短:干净 tab 完整重载并 clamp current
+        let path = live_file(
+            "live_truncate",
+            "[1.0, \"o\", \"A\"]\n[1.0, \"o\", \"B\"]\n",
+        );
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        assert_eq!(app.current_ms, 2000);
+        std::fs::write(
+            &path,
+            format!("{}\n[0.5, \"o\", \"C\"]\n", live_header()),
+        )
+        .unwrap();
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 1);
+        assert_eq!(cast.events[0].data.as_ref(), "C");
+        assert_eq!(app.total_ms, 500);
+        assert_eq!(app.current_ms, 500);
+        assert!(!app.live.as_ref().unwrap().disabled);
+        let _ = std::fs::remove_file(&path);
+
+        // 同大小重写(相同 header 与长度,内容不同)
+        let text1 = format!("{}\n[1.0, \"o\", \"AAAA\"]\n", live_header());
+        let text2 = format!("{}\n[1.0, \"o\", \"BBBB\"]\n", live_header());
+        assert_eq!(text1.len(), text2.len());
+        let path = temp_path("live_same_size").with_extension("cast");
+        std::fs::write(&path, &text1).unwrap();
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        std::fs::write(&path, &text2).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 1);
+        assert_eq!(cast.events[0].data.as_ref(), "BBBB");
+        assert_eq!(app.total_ms, 1000);
+        assert!(!app.live.as_ref().unwrap().disabled);
+        let _ = std::fs::remove_file(&path);
+
+        // rename 替换 inode 变化
+        let path = live_file("live_inode", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        let replacement = path.with_extension("new.cast");
+        std::fs::write(
+            &replacement,
+            format!("{}\n[0.5, \"o\", \"R\"]\n", live_header()),
+        )
+        .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 1);
+        assert_eq!(cast.events[0].data.as_ref(), "R");
+        assert_eq!(app.total_ms, 500);
+        assert!(!app.live.as_ref().unwrap().disabled);
+        let _ = std::fs::remove_file(&path);
+
+        // 非干净 tab 外部重写:停止 live 并保留内存内容
+        let path = live_file("live_dirty_rewrite", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        press(&mut app, &mut cast, KeyCodeLike::Char('G'));
+        let events_before = cast.events.clone();
+        app.dirty = true;
+        std::fs::write(
+            &path,
+            format!("{}\n[0.5, \"o\", \"C\"]\n", live_header()),
+        )
+        .unwrap();
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events, events_before);
+        assert_eq!(app.total_ms, 1000);
+        assert!(app.live.as_ref().unwrap().disabled);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("live paused: edited tab")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_tail_write_as_keeps_original_binding_path() {
+        let path_a = live_file("live_write_a", "[1.0, \"o\", \"A\"]\n");
+        let path_b = temp_path("live_write_b").with_extension("cast");
+        let (mut cast, mut app) = open_live_app(&path_a);
+        let base = Instant::now();
+        run_command(
+            &mut app,
+            &mut cast,
+            &format!("w {}", path_b.display()),
+        );
+        assert_eq!(cast.path, path_b);
+        assert_eq!(app.live.as_ref().unwrap().path, path_a);
+
+        // 写到其他路径后追加 B 不应被跟随
+        append_live(&path_b, b"[1.0, \"o\", \"X\"]\n");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 1);
+
+        // 原绑定路径 A 的增长仍然跟随
+        append_live(&path_a, b"[1.0, \"o\", \"Y\"]\n");
+        app.poll_live(&mut cast, live_time(base, 300));
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(cast.events[1].data.as_ref(), "Y");
+        assert_eq!(cast.path, path_b);
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn live_tail_tab_switch_isolates_state_and_catches_up_immediately() {
+        let path_a = live_file("live_tab_a", "[1.0, \"o\", \"A\"]\n");
+        let path_b = live_file("live_tab_b", "[1.0, \"o\", \"B\"]\n");
+        let (mut cast, seed_a) = Cast::load_live(&path_a).unwrap();
+        let (cast_b, seed_b) = Cast::load_live(&path_b).unwrap();
+        let mut app = App::with_config_seed(&cast, Config::default(), Some(seed_a));
+        app.add_parked_tab_live(cast_b, Some(seed_b));
+        let base = Instant::now();
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events[0].data.as_ref(), "A");
+
+        // 切到 B 后不等待 200ms 节流立即检查
+        append_live(&path_b, b"[1.0, \"o\", \"B2\"]\n");
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert_eq!(app.tab_index(), 1);
+        assert_eq!(cast.events[0].data.as_ref(), "B");
+        app.poll_live(&mut cast, live_time(base, 1));
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(cast.events[1].data.as_ref(), "B2");
+
+        // 隐藏期间 A 增长不被后台读取
+        append_live(&path_a, b"[1.0, \"o\", \"A2\"]\n");
+        app.poll_live(&mut cast, live_time(base, 2));
+        press(&mut app, &mut cast, KeyCodeLike::CtrlP);
+        assert_eq!(app.tab_index(), 0);
+        assert_eq!(cast.events.len(), 1);
+
+        // A 上次检查在 base,切回后不等节流立即追平
+        app.poll_live(&mut cast, live_time(base, 3));
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(cast.events[1].data.as_ref(), "A2");
+
+        // 关闭 B 后删除其文件,不再有来自已关闭 tab 的读取/错误
+        press(&mut app, &mut cast, KeyCodeLike::CtrlN);
+        assert_eq!(app.tab_index(), 1);
+        press(&mut app, &mut cast, KeyCodeLike::CtrlW);
+        assert_eq!(app.tab_count(), 1);
+        let _ = std::fs::remove_file(&path_b);
+        append_live(&path_a, b"[0, \"o\", \"A3\"]\n");
+        app.poll_live(&mut cast, live_time(base, 500));
+        assert_eq!(cast.events.len(), 3);
+        assert!(app.message.is_none());
+        let _ = std::fs::remove_file(&path_a);
+    }
+
+    #[test]
+    fn live_tail_stat_failure_disables_once_and_scratch_is_not_live() {
+        let path = live_file("live_stat_fail", "[1.0, \"o\", \"A\"]\n");
+        let (mut cast, mut app) = open_live_app(&path);
+        let base = Instant::now();
+        std::fs::remove_file(&path).unwrap();
+        app.poll_live(&mut cast, base);
+        assert!(app.live.as_ref().unwrap().disabled);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("live stopped: cannot stat file")
+        );
+        assert_eq!(cast.events.len(), 1);
+        app.message = None;
+        app.poll_live(&mut cast, live_time(base, 300));
+        assert!(app.message.is_none());
+        assert!(app.live.as_ref().unwrap().disabled);
+
+        let mut scratch = Cast::scratch(PathBuf::new());
+        let mut scratch_app = App::new(&scratch);
+        scratch_app.poll_live(&mut scratch, base);
+        assert!(scratch_app.live.is_none());
+        assert!(scratch_app.message.is_none());
+        assert!(scratch_app.status_message.is_none());
+    }
+
+    #[test]
+    fn live_tail_appends_clean_tab_during_export_without_cancelling() {
+        let dir = temp_path("live_export");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rec.cast");
+        std::fs::write(
+            &path,
+            format!("{}\n[1.0, \"o\", \"A\"]\n", live_header()),
+        )
+        .unwrap();
+        let (mut cast, seed) = Cast::load_live(&path).unwrap();
+        let mut app = App::with_config_seed(&cast, Config::default(), Some(seed));
+        app.set_viewport(80, 24);
+        let out = dir.join("frame.png");
+        app.start_export_frame(&cast, out.clone(), None, None);
+        assert!(app.export_task.is_some());
+        assert!(app.read_only);
+
+        let base = Instant::now();
+        append_live(&path, b"[1.0, \"o\", \"B\"]\n");
+        app.poll_live(&mut cast, base);
+        assert_eq!(cast.events.len(), 2);
+        assert!(app.export_task.is_some());
+        assert!(app.read_only);
+        wait_export(&mut app);
+        assert!(out.exists());
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("exported"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -68,8 +68,8 @@ The candidate rectangle is always normalized from `crop_anchor` and `crop_cursor
 
 Mouse capture is enabled only in Crop mode. Only left-button `Down`, `Drag`, and `Up` are accepted:
 
-- `Down` inside the visible cast canvas sets `crop_anchor` and `crop_cursor` to that cell; a `Down` outside the canvas (including bottom bar/HUD/timeline rows) is ignored and does not set an anchor.
-- `Drag` updates `crop_cursor` only when an anchor exists, clamping coordinates to the visible canvas.
+- `Down` inside the visible cast rect sets `crop_anchor` and `crop_cursor` to that cell; a `Down` outside the cast rect (including centered margins and bottom bar/HUD/timeline rows) is ignored and does not set an anchor.
+- `Drag` updates `crop_cursor` only when an anchor exists, clamping host coordinates to the offset visible cast rect before converting to local cast cells.
 - `Up` with an anchor updates/clamps the cursor, confirms the normalized rectangle, exits to Normal mode, and immediately disables mouse capture; `Up` without an anchor is ignored.
 - Right/middle buttons, wheel events, and movement without a button are ignored. Keyboard and mouse can be mixed: `Space` then mouse drag/release or `Enter` confirms, and mouse `Down` replaces an existing anchor.
 

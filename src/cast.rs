@@ -2,6 +2,17 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
+
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -54,21 +65,200 @@ pub struct Cast {
     pub from_disk: bool,
 }
 
-enum ParsedLine {
-    Blank,
-    Comment,
-    TruncatedComment,
-    Event {
-        interval: f64,
-        code: Arc<str>,
-        data: Arc<str>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileIdentity {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    Fallback {
+        len: u64,
+        modified: Option<SystemTime>,
     },
+}
+
+impl FileIdentity {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> FileIdentity {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            FileIdentity::Unix {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            FileIdentity::Fallback {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    // Unix 以 dev/ino 判定文件被替换;其他平台由长度/时间与内容校验判定
+    pub fn is_replaced(&self, other: &FileIdentity) -> bool {
+        #[cfg(unix)]
+        {
+            match (self, other) {
+                (
+                    FileIdentity::Unix { dev: d0, ino: i0 },
+                    FileIdentity::Unix { dev: d1, ino: i1 },
+                ) => d0 != d1 || i0 != i1,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (self, other);
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ParseCheckpoint {
+    pub cumulative_seconds: f64,
+    pub last_t_ms: Option<i64>,
+    pub line_no: usize,
+    // 已消费的最后一行是否以换行结束
+    pub ends_with_newline: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSeed {
+    pub identity: FileIdentity,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    // 最后一条完整行之后的字节 offset;初始恢复时指向被丢弃尾部起点
+    pub offset: usize,
+    // offset 之前已消费字节的 FNV-1a 指纹
+    pub hash: u64,
+    pub checkpoint: ParseCheckpoint,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveBatch {
+    pub events: Vec<Event>,
+    pub trailing_comments: Vec<String>,
+    pub checkpoint: ParseCheckpoint,
+    pub parsed_bytes: usize,
+}
+
+struct LineError {
+    line: usize,
+    message: String,
+}
+
+impl LineError {
+    fn text(&self) -> String {
+        format!("line {}: {}", self.line, self.message)
+    }
+}
+
+// 完整加载与增量读取共用的行级解析状态
+struct BodyParser {
+    cumulative_seconds: f64,
+    last_t_ms: Option<i64>,
+    pending_comments: Vec<String>,
+    line_no: usize,
+    ends_with_newline: bool,
+}
+
+impl BodyParser {
+    fn new() -> BodyParser {
+        BodyParser {
+            cumulative_seconds: 0.0,
+            last_t_ms: None,
+            pending_comments: Vec::new(),
+            line_no: 2,
+            ends_with_newline: true,
+        }
+    }
+
+    fn from_checkpoint(checkpoint: ParseCheckpoint, pending_comments: Vec<String>) -> BodyParser {
+        BodyParser {
+            cumulative_seconds: checkpoint.cumulative_seconds,
+            last_t_ms: checkpoint.last_t_ms,
+            pending_comments,
+            line_no: checkpoint.line_no,
+            ends_with_newline: checkpoint.ends_with_newline,
+        }
+    }
+
+    fn checkpoint(&self) -> ParseCheckpoint {
+        ParseCheckpoint {
+            cumulative_seconds: self.cumulative_seconds,
+            last_t_ms: self.last_t_ms,
+            line_no: self.line_no,
+            ends_with_newline: self.ends_with_newline,
+        }
+    }
+
+    // 输入已去掉换行与 \r 的行内容;失败时不修改任何状态
+    fn feed_content(
+        &mut self,
+        buf: &[u8],
+        has_newline: bool,
+    ) -> Result<Option<Event>, LineError> {
+        let line = self.line_no;
+        let text = std::str::from_utf8(buf).map_err(|e| LineError {
+            line,
+            message: format!("invalid UTF-8: {}", e),
+        })?;
+        if text.trim().is_empty() {
+            self.line_no += 1;
+            self.ends_with_newline = has_newline;
+            return Ok(None);
+        }
+        if text.starts_with('#') {
+            if !has_newline {
+                return Err(LineError {
+                    line,
+                    message: "truncated comment".to_string(),
+                });
+            }
+            self.pending_comments.push(text.to_string());
+            self.line_no += 1;
+            self.ends_with_newline = has_newline;
+            return Ok(None);
+        }
+        let (interval, code, data) = parse_event_fields(text).map_err(|message| LineError {
+            line,
+            message,
+        })?;
+        let next_cumulative = self.cumulative_seconds + interval;
+        let t_ms = (next_cumulative * 1000.0).round() as i64;
+        if let Some(prev) = self.last_t_ms {
+            if t_ms < prev {
+                return Err(LineError {
+                    line,
+                    message: "timestamp moved backwards".to_string(),
+                });
+            }
+        }
+        self.cumulative_seconds = next_cumulative;
+        self.last_t_ms = Some(t_ms);
+        self.line_no += 1;
+        self.ends_with_newline = has_newline;
+        Ok(Some(Event {
+            t_ms,
+            code,
+            data,
+            comments_before: std::mem::take(&mut self.pending_comments),
+        }))
+    }
 }
 
 struct PendingError {
     message: String,
     line: usize,
     line_start: usize,
+}
+
+struct ParseMeta {
+    total_bytes: usize,
+    complete_offset: usize,
+    complete_hash: u64,
+    checkpoint: ParseCheckpoint,
 }
 
 fn is_blank_line(bytes: &[u8]) -> bool {
@@ -192,14 +382,136 @@ impl Cast {
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
         let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-        let mut cast = Cast::parse_reader(path, BufReader::new(file), file_len)?;
+        let (mut cast, _) = Cast::parse_reader(path, BufReader::new(&file), file_len)?;
         cast.from_disk = true;
         Ok(cast)
     }
 
+    // TUI 加载入口:同时返回 live tail 初始状态
+    pub fn load_live(path: &Path) -> Result<(Cast, LiveSeed), String> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let meta_before = file
+            .metadata()
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let file_len = meta_before.len() as usize;
+        let (mut cast, meta) = Cast::parse_reader(path, BufReader::new(&file), file_len)?;
+        cast.from_disk = true;
+        let meta_after = file.metadata().unwrap_or(meta_before);
+        let seed = LiveSeed {
+            identity: FileIdentity::from_metadata(&meta_after),
+            len: meta.total_bytes as u64,
+            modified: meta_after.modified().ok(),
+            offset: meta.complete_offset,
+            hash: meta.complete_hash,
+            checkpoint: meta.checkpoint,
+        };
+        Ok((cast, seed))
+    }
+
     #[allow(dead_code)]
     pub fn parse(path: &Path, text: &str) -> Result<Cast, String> {
-        Cast::parse_reader(path, std::io::Cursor::new(text.as_bytes()), 0)
+        let (cast, _) = Cast::parse_reader(path, std::io::Cursor::new(text.as_bytes()), 0)?;
+        Ok(cast)
+    }
+
+    // 增量解析一段以换行结尾的完整行;失败时不修改 Cast
+    pub fn preview_live_lines(
+        &self,
+        checkpoint: &ParseCheckpoint,
+        bytes: &[u8],
+    ) -> Result<LiveBatch, String> {
+        if bytes.is_empty() || bytes.last() != Some(&b'\n') {
+            return Err("incomplete line in live batch".to_string());
+        }
+        let mut parser = BodyParser::from_checkpoint(*checkpoint, self.trailing_comments.clone());
+        let mut events = Vec::new();
+        let mut start = 0usize;
+        while start < bytes.len() {
+            let rel = bytes[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or_else(|| "incomplete line in live batch".to_string())?;
+            let end = start + rel + 1;
+            let mut content = &bytes[start..end - 1];
+            if content.last() == Some(&b'\r') {
+                content = &content[..content.len() - 1];
+            }
+            match parser.feed_content(content, true) {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(err) => return Err(err.text()),
+            }
+            start = end;
+        }
+        Ok(LiveBatch {
+            events,
+            trailing_comments: std::mem::take(&mut parser.pending_comments),
+            checkpoint: parser.checkpoint(),
+            parsed_bytes: bytes.len(),
+        })
+    }
+
+    // 计算未消费尾部在完整加载语义下的 recovery 信息,不修改 Cast
+    pub fn live_tail_recovered(
+        &self,
+        checkpoint: &ParseCheckpoint,
+        tail: &[u8],
+    ) -> Option<Recovery> {
+        if tail.is_empty() {
+            return None;
+        }
+        let mut trimmed = tail.len();
+        let mut nul_count = 0usize;
+        while trimmed > 0 && tail[trimmed - 1] == 0 {
+            trimmed -= 1;
+            nul_count += 1;
+        }
+        if trimmed == 0 {
+            let body_lines = checkpoint.line_no.saturating_sub(1);
+            let (line, dropped_lines) = if body_lines == 0 {
+                (1, 1)
+            } else if checkpoint.ends_with_newline {
+                (body_lines + 1, 1)
+            } else {
+                (body_lines, 0)
+            };
+            return Some(Recovery {
+                line,
+                dropped_lines,
+                dropped_bytes: nul_count,
+            });
+        }
+        let mut content = &tail[..trimmed];
+        if content.last() == Some(&b'\r') {
+            content = &content[..content.len() - 1];
+        }
+        let mut parser = BodyParser::from_checkpoint(*checkpoint, Vec::new());
+        match parser.feed_content(content, false) {
+            Ok(_) => {
+                if nul_count == 0 {
+                    return None;
+                }
+                let body_lines = parser.line_no.saturating_sub(1);
+                let (line, dropped_lines) = if body_lines == 0 {
+                    (1, 1)
+                } else if parser.ends_with_newline {
+                    (body_lines + 1, 1)
+                } else {
+                    (body_lines, 0)
+                };
+                Some(Recovery {
+                    line,
+                    dropped_lines,
+                    dropped_bytes: nul_count,
+                })
+            }
+            Err(err) => Some(Recovery {
+                line: err.line,
+                dropped_lines: 1,
+                dropped_bytes: tail.len(),
+            }),
+        }
     }
 
     // 流式按字节读行解析,只容忍最后一条非空内容上的截断错误
@@ -207,27 +519,27 @@ impl Cast {
         path: &Path,
         mut reader: R,
         file_len_hint: usize,
-    ) -> Result<Cast, String> {
+    ) -> Result<(Cast, ParseMeta), String> {
         let initial_capacity = if file_len_hint > 0 {
             (file_len_hint / 300).max(16)
         } else {
             0
         };
         let mut events = Vec::with_capacity(initial_capacity);
-        let mut pending_comments: Vec<String> = Vec::new();
+        let mut parser = BodyParser::new();
         let mut trailing_comments: Vec<String> = Vec::new();
         let mut header: Option<Header> = None;
-        let mut cumulative_seconds = 0.0_f64;
-        let mut last_t_ms: Option<i64> = None;
         let mut recovered: Option<Recovery> = None;
         let mut pending_error: Option<PendingError> = None;
 
         let mut buf = Vec::new();
         let mut total_bytes = 0usize;
-        let mut line_no = 1usize;
         let mut body_line_count = 0usize;
         let mut body_ends_newline = false;
         let mut trailing_nul_count = 0usize;
+        let mut hash_all = FNV_OFFSET;
+        let mut complete_offset = 0usize;
+        let mut complete_hash = FNV_OFFSET;
 
         loop {
             buf.clear();
@@ -239,8 +551,11 @@ impl Cast {
             }
             let line_start = total_bytes;
             total_bytes += n;
+            let hash_before = hash_all;
 
+            let raw_len = buf.len();
             let has_newline = buf.last() == Some(&b'\n');
+            let raw_full_hash = fnv1a_update(hash_before, &buf[..raw_len]);
             if has_newline {
                 buf.pop();
             }
@@ -257,19 +572,27 @@ impl Cast {
                     buf.truncate(trimmed);
                 }
             }
+            if !has_newline && nul_stripped_here == n {
+                // 整个末尾块都是 NUL 残留,不构成 body 行
+                if pending_error.is_none() {
+                    complete_offset = line_start;
+                    complete_hash = hash_before;
+                    hash_all = hash_before;
+                }
+                continue;
+            }
+            let chunk_complete_hash = if !has_newline && nul_stripped_here > 0 {
+                fnv1a_update(hash_before, &buf)
+            } else {
+                raw_full_hash
+            };
             // 保持 str::lines 对残余 \r 的处理语义
             if buf.last() == Some(&b'\r') {
                 buf.pop();
             }
-            if !has_newline && nul_stripped_here == n {
-                // 整个末尾块都是 NUL 残留,不构成 body 行
-                continue;
-            }
 
             body_line_count += 1;
             body_ends_newline = has_newline;
-            let current_line_no = line_no;
-            line_no += 1;
 
             if let Some(err) = &pending_error {
                 if !is_blank_line(&buf) {
@@ -282,77 +605,34 @@ impl Cast {
                 let line = std::str::from_utf8(&buf)
                     .map_err(|e| format!("line 1: invalid header UTF-8: {}", e))?;
                 header = Some(parse_header(line)?);
+                parser.ends_with_newline = has_newline;
+                hash_all = chunk_complete_hash;
+                complete_offset = total_bytes - nul_stripped_here;
+                complete_hash = hash_all;
                 continue;
             }
 
-            let parsed = (|| -> Result<ParsedLine, String> {
-                let line = std::str::from_utf8(&buf)
-                    .map_err(|e| format!("invalid UTF-8: {}", e))?;
-                if line.trim().is_empty() {
-                    return Ok(ParsedLine::Blank);
+            match parser.feed_content(&buf, has_newline) {
+                Ok(Some(event)) => {
+                    events.push(event);
+                    hash_all = chunk_complete_hash;
+                    complete_offset = total_bytes - nul_stripped_here;
+                    complete_hash = hash_all;
                 }
-                if line.starts_with('#') {
-                    if !has_newline {
-                        return Ok(ParsedLine::TruncatedComment);
-                    }
-                    return Ok(ParsedLine::Comment);
+                Ok(None) => {
+                    hash_all = chunk_complete_hash;
+                    complete_offset = total_bytes - nul_stripped_here;
+                    complete_hash = hash_all;
                 }
-                let (interval, code, data) = parse_event_fields(line)?;
-                Ok(ParsedLine::Event {
-                    interval,
-                    code,
-                    data,
-                })
-            })();
-
-            match parsed {
-                Ok(ParsedLine::Blank) => {}
-                Ok(ParsedLine::Comment) => {
-                    let line = std::str::from_utf8(&buf).unwrap();
-                    pending_comments.push(line.to_string());
-                }
-                Err(msg) => {
+                Err(err) => {
                     pending_error = Some(PendingError {
-                        message: format!("line {}: {}", current_line_no, msg),
-                        line: current_line_no,
+                        message: err.text(),
+                        line: err.line,
                         line_start,
                     });
-                }
-                Ok(ParsedLine::TruncatedComment) => {
-                    pending_error = Some(PendingError {
-                        message: format!("line {}: truncated comment", current_line_no),
-                        line: current_line_no,
-                        line_start,
-                    });
-                }
-                Ok(ParsedLine::Event {
-                    interval,
-                    code,
-                    data,
-                }) => {
-                    let next_cumulative = cumulative_seconds + interval;
-                    let t_ms = (next_cumulative * 1000.0).round() as i64;
-                    if let Some(prev) = last_t_ms {
-                        if t_ms < prev {
-                            pending_error = Some(PendingError {
-                                message: format!(
-                                    "line {}: timestamp moved backwards",
-                                    current_line_no
-                                ),
-                                line: current_line_no,
-                                line_start,
-                            });
-                            continue;
-                        }
-                    }
-                    cumulative_seconds = next_cumulative;
-                    last_t_ms = Some(t_ms);
-                    events.push(Event {
-                        t_ms,
-                        code,
-                        data,
-                        comments_before: std::mem::take(&mut pending_comments),
-                    });
+                    complete_offset = line_start;
+                    complete_hash = hash_before;
+                    hash_all = hash_before;
                 }
             }
         }
@@ -380,16 +660,25 @@ impl Cast {
 
         let header = header.ok_or_else(|| "line 1: missing header".to_string())?;
         // 没有后续事件的注释归入 trailing_comments
-        trailing_comments.extend(pending_comments);
+        trailing_comments.extend(std::mem::take(&mut parser.pending_comments));
+        let meta = ParseMeta {
+            total_bytes,
+            complete_offset,
+            complete_hash,
+            checkpoint: parser.checkpoint(),
+        };
 
-        Ok(Cast {
-            path: path.to_path_buf(),
-            header,
-            events,
-            trailing_comments,
-            recovered,
-            from_disk: false,
-        })
+        Ok((
+            Cast {
+                path: path.to_path_buf(),
+                header,
+                events,
+                trailing_comments,
+                recovered,
+                from_disk: false,
+            },
+            meta,
+        ))
     }
 
     // 序列化为 asciicast v3 文本
@@ -803,5 +1092,233 @@ mod tests {
         assert_eq!(entries, vec!["target.cast".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn apply_live(cast: &mut Cast, seed: &mut LiveSeed, complete: &[u8]) {
+        let batch = cast
+            .preview_live_lines(&seed.checkpoint, complete)
+            .unwrap();
+        cast.events.extend(batch.events);
+        cast.trailing_comments = batch.trailing_comments;
+        cast.recovered = None;
+        seed.checkpoint = batch.checkpoint;
+        seed.offset += batch.parsed_bytes;
+        seed.hash = fnv1a_update(seed.hash, complete);
+    }
+
+    #[test]
+    fn live_preview_matches_full_parse_across_chunks() {
+        let path = temp_file_path("live_chunks");
+        let initial = format!("{}\n[0.25, \"o\", \"A\"]\n# pending\n", header());
+        std::fs::write(&path, &initial).unwrap();
+        let (mut cast, mut seed) = Cast::load_live(&path).unwrap();
+        assert_eq!(seed.offset, initial.len());
+        assert_eq!(
+            cast.trailing_comments,
+            vec!["# pending".to_string()]
+        );
+        assert!(seed.checkpoint.ends_with_newline);
+
+        let mut full = initial.into_bytes();
+        let full_load = |path: &Path, bytes: &[u8]| -> Cast {
+            std::fs::write(path, bytes).unwrap();
+            Cast::load(path).unwrap()
+        };
+        // 空行
+        full.push(b'\n');
+        apply_live(&mut cast, &mut seed, b"\n");
+        let parsed = full_load(&path, &full);
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+
+        // 行前注释,保留 pending comments 顺序
+        full.extend_from_slice(b"# before\n");
+        apply_live(&mut cast, &mut seed, b"# before\n");
+        let parsed = full_load(&path, &full);
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+
+        // 多字节 UTF-8 在字符中间截断:先不消费不完整尾部
+        let line: Vec<u8> = "[0.5, \"o\", \"héllo 中文\"]\n".as_bytes().to_vec();
+        let split = line.iter().position(|&b| b == 0xe4).unwrap() + 1;
+        let prefix = &line[..split];
+        let tail = &line[split..];
+        full.extend_from_slice(prefix);
+        // 尾部不含换行,不产生完整行
+        assert!(!prefix.contains(&b'\n'));
+        let parsed = full_load(&path, &full);
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+        assert_eq!(
+            cast.live_tail_recovered(&seed.checkpoint, &full[seed.offset..]),
+            parsed.recovered
+        );
+
+        // 补齐剩余字节和换行后整行一次解析
+        full.extend_from_slice(tail);
+        apply_live(&mut cast, &mut seed, &line);
+        let parsed = full_load(&path, &full);
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+        assert!(cast.recovered.is_none());
+        assert_eq!(cast.events[1].data.as_ref(), "héllo 中文");
+
+        // 未知 code、零间隔同时间戳、空行与 trailing comments
+        let batch = "[0, \"zz\", \"wide 界\"]\n\n# trailing\n";
+        full.extend_from_slice(batch.as_bytes());
+        apply_live(&mut cast, &mut seed, batch.as_bytes());
+        let parsed = full_load(&path, &full);
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+        assert_eq!(cast.events[2].code.as_ref(), "zz");
+        assert_eq!(
+            cast.trailing_comments,
+            vec!["# trailing".to_string()]
+        );
+
+        // 后续事件到达时,之前的 trailing comments 转为 comments_before
+        let tail_line = "[0, \"o\", \"end\"]\n";
+        full.extend_from_slice(tail_line.as_bytes());
+        apply_live(&mut cast, &mut seed, tail_line.as_bytes());
+        let parsed = full_load(&path, &full);
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+        assert_eq!(
+            cast.events[1].comments_before,
+            vec!["# pending".to_string(), "# before".to_string()]
+        );
+        assert_eq!(
+            cast.events.last().unwrap().comments_before,
+            vec!["# trailing".to_string()]
+        );
+        assert_eq!(seed.offset, full.len());
+        assert_eq!(cast.events, parsed.events);
+        assert_eq!(cast.trailing_comments, parsed.trailing_comments);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_preview_batch_is_atomic_on_error() {
+        let text = format!("{}\n[0.5, \"o\", \"A\"]\n", header());
+        let cast = Cast::parse(Path::new("x.cast"), &text).unwrap();
+        let checkpoint = ParseCheckpoint {
+            cumulative_seconds: 0.5,
+            last_t_ms: Some(500),
+            line_no: 3,
+            ends_with_newline: true,
+        };
+        let batch = b"[0.1, \"o\", \"B\"]\nnot json\n[0.1, \"o\", \"C\"]\n";
+        let err = cast
+            .preview_live_lines(&checkpoint, batch)
+            .unwrap_err();
+        assert!(err.starts_with("line 4:"), "unexpected error: {}", err);
+
+        // 非法 UTF-8 行同样整批拒绝
+        let mut bad_utf8 = b"[0.1, \"o\", \"B\"]\n".to_vec();
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        bad_utf8.push(b'\n');
+        let err = cast
+            .preview_live_lines(&checkpoint, &bad_utf8)
+            .unwrap_err();
+        assert!(err.starts_with("line 4:"), "unexpected error: {}", err);
+        // 原 cast 与 checkpoint 均未被修改
+        assert_eq!(cast.events.len(), 1);
+        assert_eq!(cast.events[0].data.as_ref(), "A");
+        assert_eq!(checkpoint.line_no, 3);
+    }
+
+    #[test]
+    fn live_seed_offsets_recovery_and_completion() {
+        // 截断事件尾行前有注释:恢复 offset 指向尾行起点,注释保留为 trailing
+        let path = temp_file_path("live_recover_event");
+        let prefix = format!(
+            "{}\n[0.5, \"o\", \"A\"]\n# note\n",
+            header()
+        );
+        let tail = "[1.0, \"o\", \"B";
+        let text = format!("{}{}", prefix, tail);
+        std::fs::write(&path, &text).unwrap();
+        let (mut cast, mut seed) = Cast::load_live(&path).unwrap();
+        assert_eq!(cast.events.len(), 1);
+        assert_eq!(cast.trailing_comments, vec!["# note".to_string()]);
+        let recovery = cast.recovered.clone().unwrap();
+        assert_eq!(recovery.line, 4);
+        assert_eq!(recovery.dropped_bytes, tail.len());
+        assert_eq!(seed.offset, prefix.len());
+        assert_eq!(seed.checkpoint.line_no, 4);
+        assert_eq!(
+            seed.hash,
+            fnv1a_update(FNV_OFFSET, &text.as_bytes()[..seed.offset])
+        );
+
+        // 补全尾行后事件只出现一次,注释挂到该事件上
+        let completed = format!("{}\"]\n", text);
+        std::fs::write(&path, &completed).unwrap();
+        let bytes = &completed.as_bytes()[seed.offset..];
+        let complete = &bytes[..bytes.iter().rposition(|&b| b == b'\n').unwrap() + 1];
+        apply_live(&mut cast, &mut seed, complete);
+        let full = Cast::parse(&path, &completed).unwrap();
+        assert_eq!(cast.events, full.events);
+        assert_eq!(cast.trailing_comments, full.trailing_comments);
+        assert_eq!(cast.events.len(), 2);
+        assert_eq!(cast.events[1].data.as_ref(), "B");
+        assert_eq!(cast.events[1].comments_before, vec!["# note".to_string()]);
+        assert!(cast.recovered.is_none());
+        assert!(full.recovered.is_none());
+
+        // 截断 comment 尾行:补全换行后成为 trailing comment
+        let path = temp_file_path("live_recover_comment");
+        let prefix = format!("{}\n[0.5, \"o\", \"A\"]\n", header());
+        let text = format!("{}# partial", prefix);
+        std::fs::write(&path, &text).unwrap();
+        let (mut cast, mut seed) = Cast::load_live(&path).unwrap();
+        let recovery = cast.recovered.clone().unwrap();
+        assert_eq!(recovery.line, 3);
+        assert_eq!(seed.offset, prefix.len());
+        let completed = format!("{}# partial comment\n", prefix);
+        std::fs::write(&path, &completed).unwrap();
+        apply_live(&mut cast, &mut seed, b"# partial comment\n");
+        let full = Cast::parse(&path, &completed).unwrap();
+        assert_eq!(cast.events, full.events);
+        assert_eq!(cast.trailing_comments, full.trailing_comments);
+        assert_eq!(
+            cast.trailing_comments,
+            vec!["# partial comment".to_string()]
+        );
+        assert!(cast.recovered.is_none());
+        let _ = std::fs::remove_file(&path);
+
+        // NUL 残尾:offset 指向 NUL 之前
+        let path = temp_file_path("live_nul_tail");
+        let prefix = format!("{}\n[0.5, \"o\", \"A\"]\n", header());
+        let mut bytes = prefix.clone().into_bytes();
+        bytes.extend_from_slice(&[0, 0, 0]);
+        std::fs::write(&path, &bytes).unwrap();
+        let (cast, seed) = Cast::load_live(&path).unwrap();
+        assert_eq!(cast.events.len(), 1);
+        let recovery = cast.recovered.clone().unwrap();
+        assert_eq!(recovery.dropped_bytes, 3);
+        assert_eq!(seed.offset, prefix.len());
+        assert_eq!(
+            seed.hash,
+            fnv1a_update(FNV_OFFSET, &bytes[..seed.offset])
+        );
+        assert!(seed.checkpoint.ends_with_newline);
+        assert_eq!(
+            cast.live_tail_recovered(&seed.checkpoint, &bytes[seed.offset..]),
+            cast.recovered
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // 末尾事件无换行时完整加载接受它,offset 在其之后且标记未以换行结束
+        let path = temp_file_path("live_no_newline_event");
+        let text = format!("{}\n[0.5, \"o\", \"A\"]", header());
+        std::fs::write(&path, &text).unwrap();
+        let (cast, seed) = Cast::load_live(&path).unwrap();
+        assert_eq!(cast.events.len(), 1);
+        assert!(cast.recovered.is_none());
+        assert_eq!(seed.offset, text.len());
+        assert!(!seed.checkpoint.ends_with_newline);
+        let _ = std::fs::remove_file(&path);
     }
 }

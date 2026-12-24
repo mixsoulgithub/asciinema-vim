@@ -170,17 +170,17 @@ fn run() -> Result<ExitCode, String> {
     let prefs = config::load_config(cli.config.as_deref(), cli.no_config)?;
     let mut loaded = Vec::with_capacity(cli.files.len());
     for path in &cli.files {
-        loaded.push(Cast::load(path)?);
+        loaded.push(Cast::load_live(path)?);
     }
     let mut casts = loaded.into_iter();
-    let mut cast = casts.next().unwrap();
+    let (mut cast, first_seed) = casts.next().unwrap();
 
     install_panic_hook();
     let _guard = TerminalGuard::enter().map_err(|e| format!("terminal setup failed: {}", e))?;
 
-    let mut app = App::with_config(&cast, prefs);
-    for extra in casts {
-        app.add_parked_tab(extra);
+    let mut app = App::with_config_seed(&cast, prefs, Some(first_seed));
+    for (extra, seed) in casts {
+        app.add_parked_tab_live(extra, Some(seed));
     }
     let mut renderer = Renderer::new();
     let stdout = io::stdout();
@@ -208,6 +208,10 @@ fn run() -> Result<ExitCode, String> {
             app.set_viewport(cols as usize, rows as usize);
         }
         let now = Instant::now();
+        app.poll_live(&mut cast, now);
+        if app.take_redraw_requested() {
+            renderer.invalidate();
+        }
         app.tick(&cast, now)
             .map_err(|e| format!("replay error: {}", e))?;
 
